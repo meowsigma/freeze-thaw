@@ -109,7 +109,10 @@ fn show(store: &Store) {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(any(target_os = "macos", windows))]
+#[path = "native_platform.rs"]
+mod platform;
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 mod platform {
     use super::*;
     pub fn run(_: Verb, _: &Store, _: bool) -> Result<()> {

@@ -1,0 +1,9 @@
+# macOS desktop acceptance (manual)
+
+CI builds and performs a read-only installer smoke test without requesting any permission. Run the following in an interactive test account on a Mac with throwaway app windows and a scratch `--state-dir`. Do not freeze windows with private titles or tab URLs.
+
+1. Install and check `codesign --verify --strict ~/.local/bin/freeze-thaw`. Without Accessibility permission, run `status` and `freeze`; titles may be absent because macOS restricts WindowServer metadata. Run `thaw` and verify the system prompt and the single-line instruction, non-zero exit, and no app launch or movement.
+2. Enable the terminal or app in **System Settings > Privacy & Security > Accessibility**, and restart the terminal if needed. Freeze two uniquely titled windows, including one on a different display. Verify title, bundle-derived exe path, coordinates, and display ID. Move one and close the other; thaw and check launch, report, and placement. Repeat with the secondary display left of the primary.
+3. Verify that untitled and duplicate-title placement does not guess. Minimized windows are generally absent from the on-screen CG list; fullscreen and minimized windows identified via Accessibility are not repositioned. Test that `--ws` is rejected and that the backend cannot enumerate or switch other Spaces. macOS/app launch policy may activate an app or cause the OS to switch Spaces.
+4. With a disposable Chromium browser profile, open uniquely titled tabs and let the browser journal them. Freeze, quit the browser, and thaw; verify `--new-window` reopens supported URLs in order. Browser active tab selection, arbitrary profile roots and process handoff are best effort or unsupported.
+5. Reinstall from the same release and confirm trust still works; test upgrading too, since macOS may require reauthorizing an ad-hoc signed update. Uninstall and verify snapshots are preserved.
