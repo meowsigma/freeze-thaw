@@ -87,7 +87,7 @@ fn main() -> Result<()> {
         show(&store);
         return Ok(());
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     if let Verb::Thaw {
         dry_run: true,
         json,

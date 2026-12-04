@@ -9,6 +9,60 @@ use freeze_thaw_windows::Windows as Native;
 use serde_json::json;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+pub fn preview(
+    store: &Store,
+    selected: Option<&std::path::Path>,
+    ws: &[i32],
+    json: bool,
+) -> Result<()> {
+    anyhow::ensure!(ws.is_empty(), "virtual desktops are not supported (--ws)");
+    let Some(path) = selected
+        .map(std::path::Path::to_path_buf)
+        .or_else(|| store.source())
+    else {
+        if json {
+            println!(
+                "{}",
+                serde_json::json!({"source":null,"windows":[],"missing_monitors":[],"warnings":[]})
+            );
+        } else {
+            println!("nothing frozen yet");
+        }
+        return Ok(());
+    };
+    let snapshot =
+        load::<Snapshot>(&path).with_context(|| format!("invalid snapshot {}", path.display()))?;
+    let plan = Native.build_thaw_plan(&snapshot.windows)?.preview(
+        &path,
+        &snapshot.saved,
+        snapshot.name.as_deref(),
+    );
+    if json {
+        println!("{}", serde_json::to_string_pretty(&plan)?);
+    } else {
+        println!("Thaw preview: {}", path.display());
+        for row in plan["windows"].as_array().into_iter().flatten() {
+            println!(
+                "{}: {} {}",
+                row["action"].as_str().unwrap_or_default(),
+                row["title"].as_str().unwrap_or_default(),
+                row.get("launch")
+                    .or_else(|| row.get("reason"))
+                    .map_or(String::new(), ToString::to_string)
+            );
+        }
+        for warning in plan["warnings"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str())
+        {
+            eprintln!("{warning}");
+        }
+    }
+    Ok(())
+}
+
 pub fn run(verb: Verb, store: &Store, quiet: bool) -> Result<()> {
     let backend = Native;
     // Prompt only for operations that actually control windows. Do not spawn
@@ -57,7 +111,8 @@ pub fn run(verb: Verb, store: &Store, quiet: bool) -> Result<()> {
             };
             let s = load::<Snapshot>(&path)
                 .with_context(|| format!("invalid snapshot {}", path.display()))?;
-            let (open, reopened, failures) = backend.restore(&s.windows)?;
+            let (open, reopened, failures) =
+                backend.execute_thaw(backend.build_thaw_plan(&s.windows)?)?;
             store.put("last-thaw.json", &json!({"at":epoch,"items":[]}))?;
             store.set("restore.log", &failures.join("\n"))?;
             for note in &failures {

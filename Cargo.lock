@@ -185,6 +185,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "chrono",
+ "regex-lite",
  "serde",
  "serde_json",
 ]
@@ -204,7 +205,6 @@ dependencies = [
  "anyhow",
  "chrono",
  "freeze-thaw-core",
- "regex-lite",
  "serde",
  "serde_json",
  "shlex 1.3.0",

@@ -7,7 +7,7 @@ import shlex
 import subprocess
 import tempfile
 
-HOME = Path('/home/sigma')
+HOME = Path.home()
 STATE = HOME / '.local/state'
 DATA = STATE / 'window-layout'
 RUST = Path(os.environ.get('FREEZE_THAW_BIN', Path(__file__).resolve().parents[2] / 'target/debug/freeze-thaw')).resolve(strict=True)

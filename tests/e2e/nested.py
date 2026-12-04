@@ -389,6 +389,32 @@ SUITES=[
 ]
 
 
+def sample_thaw(argv, env, loc, snapshot, retained, label):
+    guard(env)
+    assert retained, 'fixture must have at least one already-correct tile'
+    name='warm-'+label.replace(' ','-')
+    job=proc(argv,env,loc/(name+'.log'))
+    start=time.monotonic(); count=0; violations=[]; last=start; gap=0
+    try:
+        with (loc/(name+'.jsonl')).open('w') as trace:
+            while True:
+                now=time.monotonic(); gap=max(gap,now-last); last=now
+                current={c['address']:positions(c) for c in rows() if c['address'] in retained}
+                print(json.dumps({'elapsed':now-start,'retained':current}),file=trace)
+                count+=1
+                if current!=retained: violations.append((now-start,current))
+                if job.poll() is not None: break
+                assert now-start<45, 'warm thaw timed out'
+                time.sleep(.005)
+        assert job.returncode==0, job.returncode
+        assert count>=10 and not violations, (count,violations[:4])
+        print('WARM',label,'geometry unchanged',len(retained),'tiles',count,
+              'samples; max sample gap ms',round(gap*1000,2),flush=True)
+        return (loc/(name+'.log')).read_text().strip()
+    finally:
+        if job.poll() is None: stop(job.pid,str(snapshot));job.wait(timeout=10)
+
+
 def ws5_scenarios():
     loc=root/'ws5'; loc.mkdir()
     d=dict(env,XDG_STATE_HOME=str(loc/'state'))
@@ -423,7 +449,14 @@ def ws5_scenarios():
                 previous=[c for c in rows() if c['workspace']['id']==5 and c['at'] in closeat]
                 for c in previous: stop(c['pid'],str(loc))
                 wait(lambda: not any(c['pid'] in {p['pid'] for p in previous} for c in rows()))
-                message=run([str(script),'thaw','--file',str(snapshot),'--ws','5','--quiet'],d)
+                argv=[str(script),'thaw','--file',str(snapshot),'--ws','5','--quiet']
+                if label in ('close top-left big','close tiny corner'):
+                    exact={e['title']:positions(e) for e in fixture['windows']}
+                    retained={c['address']:positions(c) for c in rows()
+                              if c['title'] in before and positions(c)==exact[c['title']]}
+                    message=sample_thaw(argv,d,loc,snapshot,retained,label)
+                else:
+                    message=run(argv,d)
                 current={c['title']:c['pid'] for c in rows() if c['workspace']['id']==5}
                 report=readj(data/'last-thaw.json')
                 ok=(saved_shape()==target and len(current)==len(shape) and f'reopened {len(previous)}' in message and
@@ -448,8 +481,8 @@ def compatibility():
     loc=root/'compat';loc.mkdir()
     d=dict(env,XDG_STATE_HOME=str(loc/'state'))
     data=loc/'state/window-layout'; data.mkdir(parents=True)
-    real=P('/home/sigma/.local/state/window-layout')
-    py=P('/home/sigma/.local/bin/window-layout')
+    real=P.home()/'.local/state/window-layout'
+    py=P(os.environ.get('WL_PYTHON_REFERENCE', P.home()/'.local/bin/window-layout'))
     alias=loc/'window-layout'; alias.symlink_to(script)
     for name in ('freezes','autosaves'):
         shutil.copytree(real/name,data/name)

@@ -17,6 +17,7 @@ use freeze_thaw_core::{
     backend::{Backend, Placement},
     matching::pair,
     model::{Monitor, Window, Workspace},
+    thaw::{Decision, DesktopPlan},
 };
 use serde_json::json;
 use std::{
@@ -250,6 +251,64 @@ fn monitor_name(id: u32) -> String {
 }
 
 impl MacOs {
+    fn launch_argv(w: &Window) -> Result<Vec<String>> {
+        let (exe, args) = w
+            .cmd
+            .as_deref()
+            .and_then(<[_]>::split_first)
+            .context("no saved executable")?;
+        let bundle = bundle_path(exe).context("not a macOS app bundle executable")?;
+        ensure!(
+            Path::new(bundle).is_absolute() && Path::new(bundle).is_dir(),
+            "app bundle not found"
+        );
+        let mut argv = vec![
+            "/usr/bin/open".into(),
+            "-n".into(),
+            "-a".into(),
+            bundle.into(),
+        ];
+        let browser = freeze_thaw_desktop::browser_args(w);
+        let args = browser.as_deref().unwrap_or(args);
+        if !args.is_empty() {
+            argv.push("--args".into());
+            argv.extend_from_slice(args);
+        }
+        Ok(argv)
+    }
+    fn launch_planned(&self, w: &Window, argv: &[String]) -> Result<Option<Window>> {
+        let exe = &w.cmd.as_ref().context("no saved executable")?[0];
+        let prior = self
+            .windows()?
+            .into_iter()
+            .map(|w| w.address)
+            .collect::<HashSet<_>>();
+        let launch = |args: &[String]| -> Result<bool> {
+            Ok(Command::new(&argv[0]).args(args).status()?.success())
+        };
+        ensure!(
+            launch(&argv[1..])? || launch(&argv[2..])?,
+            "open failed for {}",
+            argv[3]
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut key = w.clone();
+        key.address.clear();
+        key.pid = 0;
+        while Instant::now() < deadline {
+            let candidates = self
+                .windows()?
+                .into_iter()
+                .filter(|new| new.class == exe.as_str() && !prior.contains(&new.address))
+                .collect::<Vec<_>>();
+            if let Some(i) = pair(std::slice::from_ref(&key), &candidates)[0] {
+                return Ok(Some(candidates[i].clone()));
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        Ok(None)
+    }
+
     pub fn prepare_restore(&self) -> Result<()> {
         let key = unsafe { kAXTrustedCheckOptionPrompt }.cast();
         let val = unsafe { kCFBooleanTrue }.cast();
@@ -265,41 +324,52 @@ impl MacOs {
         Ok(())
     }
 
-    pub fn restore(&self, saved: &[Window]) -> Result<(usize, usize, Vec<String>)> {
+    pub fn build_thaw_plan(&self, saved: &[Window]) -> Result<DesktopPlan> {
         let live = self.windows()?;
         let mut keys = saved.to_vec();
         for w in &mut keys {
             w.pid = 0;
             w.address.clear();
         }
+        let matched = pair(&keys, &live);
+        Ok(DesktopPlan::build(saved, live, matched, |w| {
+            Self::launch_argv(w).map_err(|e| e.to_string())
+        }))
+    }
+    pub fn execute_thaw(&self, plan: DesktopPlan) -> Result<(usize, usize, Vec<String>)> {
+        let DesktopPlan {
+            saved,
+            baseline: live,
+            decisions,
+        } = plan;
         let mut used = live
             .iter()
             .map(|w| w.address.clone())
             .collect::<HashSet<_>>();
         let (mut open, mut launched, mut failures) = (0, 0, Vec::new());
-        for (target, match_) in saved.iter().zip(pair(&keys, &live)) {
-            let outcome = (|| -> Result<()> {
-                ensure!(
-                    !target.title.trim().is_empty(),
-                    "skipped window without a readable title"
-                );
-                let matched = if let Some(i) = match_ {
-                    open += 1;
-                    live[i].clone()
-                } else {
-                    let launched_window = self.launch(target)?.context(
-                        "could not identify a newly launched window in the current Space",
-                    )?;
-                    ensure!(
-                        used.insert(launched_window.address.clone()),
-                        "window already known before launch"
-                    );
-                    launched += 1;
-                    launched_window
+        for (target, decision) in saved.iter().zip(decisions) {
+            let result = (|| -> Result<()> {
+                let matched = match decision {
+                    Decision::Skip(reason) => bail!("{reason}"),
+                    Decision::Retain(i) => {
+                        open += 1;
+                        live[i].clone()
+                    }
+                    Decision::Launch(argv) => {
+                        let launched_window = self.launch_planned(target, &argv)?.context(
+                            "could not identify a newly launched window in the current Space",
+                        )?;
+                        ensure!(
+                            used.insert(launched_window.address.clone()),
+                            "window already known before launch"
+                        );
+                        launched += 1;
+                        launched_window
+                    }
                 };
                 self.place_window(&matched, Some(target.at), target.size)
             })();
-            if let Err(error) = outcome {
+            if let Err(error) = result {
                 failures.push(format!("{}: {error:#}", target.class));
             }
         }
@@ -455,6 +525,7 @@ impl Backend for MacOs {
                     y: rect.origin.y as i32,
                     focused: display == unsafe { CGMainDisplayID() },
                     active: Workspace {
+                        windows: 0,
                         id: 1,
                         monitor: name.clone(),
                     },
@@ -476,51 +547,7 @@ impl Backend for MacOs {
     }
 
     fn launch(&self, w: &Window) -> Result<Option<Window>> {
-        let (exe, args) = w
-            .cmd
-            .as_deref()
-            .and_then(<[_]>::split_first)
-            .context("no saved executable")?;
-        let bundle = bundle_path(exe).context("not a macOS app bundle executable")?;
-        ensure!(
-            Path::new(bundle).is_absolute() && Path::new(bundle).is_dir(),
-            "app bundle not found"
-        );
-        let prior = self
-            .windows()?
-            .into_iter()
-            .map(|w| w.address)
-            .collect::<HashSet<_>>();
-        let browser = freeze_thaw_desktop::browser_args(w);
-        let args = browser.as_deref().unwrap_or(args);
-        let launch = |new_instance: bool| -> Result<bool> {
-            let mut command = Command::new("/usr/bin/open");
-            if new_instance {
-                command.arg("-n");
-            }
-            command.args(["-a", bundle]);
-            if !args.is_empty() {
-                command.arg("--args").args(args);
-            }
-            Ok(command.status()?.success())
-        };
-        ensure!(launch(true)? || launch(false)?, "open failed for {bundle}");
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let mut key = w.clone();
-        key.address.clear();
-        key.pid = 0;
-        while Instant::now() < deadline {
-            let candidates = self
-                .windows()?
-                .into_iter()
-                .filter(|new| new.class == exe.as_str() && !prior.contains(&new.address))
-                .collect::<Vec<_>>();
-            if let Some(i) = pair(std::slice::from_ref(&key), &candidates)[0] {
-                return Ok(Some(candidates[i].clone()));
-            }
-            thread::sleep(Duration::from_millis(100));
-        }
-        Ok(None)
+        self.launch_planned(w, &Self::launch_argv(w)?)
     }
 
     fn place(&self, address: &str, placement: Placement<'_>) -> Result<()> {

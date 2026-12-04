@@ -3,6 +3,7 @@ use anyhow::{Context, Result, bail};
 use freeze_thaw_core::{
     backend::{Backend, Placement},
     model::{Monitor, Window, Workspace},
+    thaw::{Decision, DesktopPlan},
 };
 use serde_json::json;
 use std::{
@@ -318,11 +319,81 @@ fn set_position(hwnd: HWND, at: [i32; 2], size: [i32; 2]) -> Result<()> {
 }
 
 impl Windows {
+    fn launch_argv(w: &Window) -> Result<Vec<String>> {
+        let (exe, args) = w
+            .cmd
+            .as_deref()
+            .and_then(<[_]>::split_first)
+            .context("no saved executable")?;
+        let path = Path::new(exe);
+        anyhow::ensure!(
+            path.is_absolute()
+                && path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("exe")),
+            "expected an absolute .exe path"
+        );
+        anyhow::ensure!(path.is_file(), "saved executable not found");
+        let mut argv = vec![exe.clone()];
+        argv.extend(freeze_thaw_desktop::browser_args(w).unwrap_or_else(|| args.to_vec()));
+        Ok(argv)
+    }
+    fn launch_planned(&self, w: &Window, argv: &[String]) -> Result<Option<Window>> {
+        let exe = &argv[0];
+        let prior = self
+            .windows()?
+            .into_iter()
+            .map(|w| w.address)
+            .collect::<HashSet<_>>();
+        let mut child = Command::new(exe)
+            .args(&argv[1..])
+            .spawn()
+            .with_context(|| format!("launching {exe}"))?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut single = None;
+        while Instant::now() < deadline {
+            if child.try_wait()?.is_some() {
+                return Ok(None);
+            }
+            let candidates = self
+                .windows()?
+                .into_iter()
+                .filter(|new| {
+                    new.pid == child.id()
+                        && exe_key(&new.class) == exe_key(exe)
+                        && !prior.contains(&new.address)
+                })
+                .collect::<Vec<_>>();
+            if let Some(found) = pair(std::slice::from_ref(w), &candidates)[0] {
+                return Ok(Some(candidates[found].clone()));
+            }
+            single = if candidates.len() == 1 {
+                candidates.into_iter().next()
+            } else {
+                None
+            };
+            thread::sleep(Duration::from_millis(100));
+        }
+        Ok(single)
+    }
+
     pub fn prepare_restore(&self) -> Result<()> {
         Ok(())
     }
-    pub fn restore(&self, saved: &[Window]) -> Result<(usize, usize, Vec<String>)> {
+    pub fn build_thaw_plan(&self, saved: &[Window]) -> Result<DesktopPlan> {
         let live = self.windows()?;
+        let matched = pair(saved, &live);
+        Ok(DesktopPlan::build(saved, live, matched, |w| {
+            Self::launch_argv(w).map_err(|e| e.to_string())
+        }))
+    }
+    pub fn execute_thaw(&self, plan: DesktopPlan) -> Result<(usize, usize, Vec<String>)> {
+        let DesktopPlan {
+            saved,
+            baseline: live,
+            decisions,
+        } = plan;
         let mut open = 0;
         let mut reopened = 0;
         let mut failures = Vec::new();
@@ -330,21 +401,25 @@ impl Windows {
             .iter()
             .map(|w| w.address.clone())
             .collect::<HashSet<_>>();
-        for (w, matched) in saved.iter().zip(pair(saved, &live)) {
+        for (w, decision) in saved.iter().zip(decisions) {
             let result = (|| -> Result<()> {
-                let entry = if let Some(i) = matched {
-                    open += 1;
-                    live[i].clone()
-                } else {
-                    let fresh = self
-                        .launch(w)?
-                        .context("could not identify a newly launched window")?;
-                    anyhow::ensure!(
-                        used.insert(fresh.address.clone()),
-                        "window already known before launch"
-                    );
-                    reopened += 1;
-                    fresh
+                let entry = match decision {
+                    Decision::Skip(reason) => bail!("{reason}"),
+                    Decision::Retain(i) => {
+                        open += 1;
+                        live[i].clone()
+                    }
+                    Decision::Launch(argv) => {
+                        let fresh = self
+                            .launch_planned(w, &argv)?
+                            .context("could not identify a newly launched window")?;
+                        anyhow::ensure!(
+                            used.insert(fresh.address.clone()),
+                            "window already known before launch"
+                        );
+                        reopened += 1;
+                        fresh
+                    }
                 };
                 self.restore_placement(w, &entry)
             })();
@@ -484,6 +559,7 @@ impl Backend for Windows {
                     y: info.monitorInfo.rcMonitor.top,
                     focused,
                     active: Workspace {
+                        windows: 0,
                         id: 1,
                         monitor: name.clone(),
                     },
@@ -508,56 +584,7 @@ impl Backend for Windows {
     }
 
     fn launch(&self, w: &Window) -> Result<Option<Window>> {
-        let (exe, args) = w
-            .cmd
-            .as_deref()
-            .and_then(<[_]>::split_first)
-            .context("no saved executable")?;
-        let path = Path::new(exe);
-        anyhow::ensure!(
-            path.is_absolute()
-                && path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|e| e.eq_ignore_ascii_case("exe")),
-            "expected an absolute .exe path"
-        );
-        let prior = self
-            .windows()?
-            .into_iter()
-            .map(|w| w.address)
-            .collect::<HashSet<_>>();
-        let browser = freeze_thaw_desktop::browser_args(w);
-        let mut child = Command::new(path)
-            .args(browser.as_deref().unwrap_or(args))
-            .spawn()
-            .with_context(|| format!("launching {exe}"))?;
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let mut single = None;
-        while Instant::now() < deadline {
-            if child.try_wait()?.is_some() {
-                return Ok(None);
-            }
-            let candidates = self
-                .windows()?
-                .into_iter()
-                .filter(|new| {
-                    new.pid == child.id()
-                        && exe_key(&new.class) == exe_key(exe)
-                        && !prior.contains(&new.address)
-                })
-                .collect::<Vec<_>>();
-            if let Some(found) = pair(std::slice::from_ref(w), &candidates)[0] {
-                return Ok(Some(candidates[found].clone()));
-            }
-            single = if candidates.len() == 1 {
-                candidates.into_iter().next()
-            } else {
-                None
-            };
-            thread::sleep(Duration::from_millis(100));
-        }
-        Ok(single)
+        self.launch_planned(w, &Self::launch_argv(w)?)
     }
 
     fn place(&self, address: &str, placement: Placement<'_>) -> Result<()> {

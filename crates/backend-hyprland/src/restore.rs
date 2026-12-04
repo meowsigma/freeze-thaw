@@ -8,7 +8,7 @@ use anyhow::{Context, Result};
 use freeze_thaw_core::{
     backend::{Backend, Placement},
     model::{Monitor, Snapshot, Window, launchable},
-    planner::{self, Dock, Retry},
+    planner::{self, Dock, Retry, SplitRepair},
     status::label,
 };
 use serde_json::{Value, json};
@@ -303,14 +303,20 @@ impl Hyprland {
                 } else if run.class_indices.contains(&i) {
                     Ok(run.class_windows.remove(&i))
                 } else {
-                    self.scope(ws, mon, !has_unrelated)?;
+                    // Launch off-workspace so a new tiled client does not temporarily
+                    // split an arbitrary retained tile before we can place it.
+                    self.scope(
+                        if cold { ws } else { run.stage },
+                        mon,
+                        cold && !has_unrelated,
+                    )?;
                     apps::launch_planned(self, e, &launches[&i].argv, &mut run.owned)
                 };
                 match found {
                     Ok(Some(c)) => {
                         self.place(&c.address, Placement::Float(true))?;
                         if c.workspace != ws {
-                            self.scope(ws, mon, !has_unrelated)?;
+                            self.scope(ws, mon, cold && !has_unrelated)?;
                             self.place(&c.address, Placement::Workspace(ws))?;
                         }
                         fresh.insert(i);
@@ -355,32 +361,52 @@ impl Hyprland {
                     .iter()
                     .filter(|c| c.workspace == ws && !c.floating)
                     .all(|c| w.known.values().any(|a| a == &c.address));
-                // Rebuild only a wholly owned tiled set. Unrelated tiles never get floated,
-                // moved or targeted, even if their presence means a partial geometry match.
                 let tiled: Vec<_> = w
                     .known
                     .keys()
                     .filter(|&&i| !saved[i].floating)
                     .map(|&i| (i, &saved[i]))
                     .collect();
-                if no_extras {
+                if cold && no_extras {
                     self.rebuild(ws, &w.known, &tiled)?;
                 } else {
                     let mut inserted: Vec<_> = tiled
                         .iter()
                         .copied()
-                        .filter(|(i, _)| !fresh.contains(i))
                         .filter(|(i, _)| {
-                            current
-                                .iter()
-                                .any(|c| c.address == w.known[i] && !c.floating)
+                            !fresh.contains(i)
+                                && current
+                                    .iter()
+                                    .any(|c| c.address == w.known[i] && !c.floating)
                         })
                         .collect();
                     for &(i, e) in &tiled {
                         if !fresh.contains(&i) {
                             continue;
                         }
-                        if let Some((j, direction)) = planner::neighbor(e, &inserted) {
+                        inserted.push((i, e));
+                        inserted.sort_by_key(|(i, _)| *i);
+                        if no_extras && let Some(docks) = planner::repair_branch(i, &inserted) {
+                            for action in &docks {
+                                if let Dock::Split(new, _, _) = action
+                                    && *new != i
+                                {
+                                    self.place(&w.known[new], Placement::Float(true))?;
+                                }
+                            }
+                            for action in docks {
+                                if let Dock::Split(new, anchor, direction) = action {
+                                    self.place(
+                                        &w.known[&new],
+                                        Placement::Dock {
+                                            beside: &w.known[&anchor],
+                                            direction,
+                                        },
+                                    )?;
+                                }
+                            }
+                        } else if let Some((j, direction, lift)) = planner::insertion(i, &inserted)
+                        {
                             self.place(
                                 &w.known[&i],
                                 Placement::Dock {
@@ -388,10 +414,20 @@ impl Hyprland {
                                     direction,
                                 },
                             )?;
+                            if lift && no_extras {
+                                self.settle(ws)?;
+                                self.focus(&w.known[&i])?;
+                                self.lua(r#"hl.dsp.layout("movetoroot")"#)?;
+                            }
                         } else {
                             self.place(&w.known[&i], Placement::Float(false))?;
                         }
-                        inserted.push((i, e));
+                        if no_extras {
+                            self.fix_tree(ws, &w.known, &inserted)?;
+                        }
+                    }
+                    if no_extras && self.fix_tree(ws, &w.known, &inserted)? {
+                        self.fit(ws, &w.known, &inserted)?;
                     }
                 }
             }
@@ -424,18 +460,7 @@ impl Hyprland {
                 if retry == Retry::Rebuild {
                     self.rebuild(ws, &known, &tiled)?;
                 } else {
-                    let observed: Vec<_> = tiled
-                        .iter()
-                        .filter_map(|(i, _)| {
-                            Some((
-                                *i,
-                                current
-                                    .iter()
-                                    .find(|c| c.address == known[i] && !c.floating)?,
-                            ))
-                        })
-                        .collect();
-                    if planner::tile(&tiled) == planner::tile(&observed) {
+                    if self.fix_tree(ws, &known, &tiled)? {
                         self.fit(ws, &known, &tiled)?;
                     }
                 }
@@ -535,22 +560,30 @@ impl Hyprland {
                     }
                 }
             }
-            let mut pairs = Vec::new();
-            for (rank, i) in group.members.iter().copied().enumerate() {
-                for (j, c) in found.iter().enumerate() {
-                    let exact = freeze_thaw_core::matching::same_title(&saved[i], c);
-                    pairs.push((exact, std::cmp::Reverse(rank), i, j));
+            if !found.is_empty() {
+                // Startup windows can first expose a placeholder title.
+                thread::sleep(Duration::from_millis(1500));
+                for c in self.windows()? {
+                    if let Some(w) = found.iter_mut().find(|w| w.address == c.address) {
+                        w.title = c.title;
+                    }
                 }
             }
-            pairs.sort_unstable_by(|a, b| b.cmp(a));
-            let mut used = BTreeSet::new();
-            for (_, _, i, j) in pairs {
-                if let std::collections::btree_map::Entry::Vacant(slot) = run.class_windows.entry(i)
-                    && used.insert(j)
-                {
+            let titles: Vec<_> = found
+                .iter()
+                .map(|w| (w.address.as_str(), w.title.as_str()))
+                .collect();
+            let wanted: Vec<_> = group
+                .members
+                .iter()
+                .map(|&i| saved[i].title.as_str())
+                .collect();
+            let pairs = freeze_thaw_core::matching::pair_startup_titles(&wanted, &titles);
+            for (&i, j) in group.members.iter().zip(pairs) {
+                if let Some(j) = j {
                     let c = &found[j];
                     self.place(&c.address, Placement::Float(true))?;
-                    slot.insert(c.clone());
+                    run.class_windows.insert(i, c.clone());
                 }
             }
         }
@@ -617,6 +650,34 @@ impl Hyprland {
             }
         }
         Ok(())
+    }
+    fn fix_tree(
+        &self,
+        ws: i32,
+        known: &BTreeMap<usize, String>,
+        tiled: &[(usize, &Window)],
+    ) -> Result<bool> {
+        for _ in 0..10 {
+            let current = self.settle(ws)?;
+            let live: Vec<_> = tiled
+                .iter()
+                .filter_map(|(i, _)| {
+                    current
+                        .iter()
+                        .find(|c| c.workspace == ws && c.address == known[i] && !c.floating)
+                        .map(|w| (*i, w))
+                })
+                .collect();
+            let (i, op) = match planner::split_repair(tiled, &live) {
+                SplitRepair::Exact => return Ok(true),
+                SplitRepair::Stuck => return Ok(false),
+                SplitRepair::Toggle(i) => (i, "togglesplit"),
+                SplitRepair::Swap(i) => (i, "swapsplit"),
+            };
+            self.focus(&known[&i])?;
+            self.lua(&format!(r#"hl.dsp.layout("{op}")"#))?;
+        }
+        Ok(false)
     }
     fn rebuild(
         &self,

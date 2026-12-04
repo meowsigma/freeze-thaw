@@ -6,7 +6,7 @@ Build and run from the checkout:
 
 ```sh
 cargo build
-export TMPDIR=/home/sigma/.hermes/cache/scratch
+export TMPDIR="$HOME/.cache/freeze-thaw-e2e"
 # Optional: collect the private compositor, app, restore and notification logs here.
 export WL_EVIDENCE_DIR="$HOME/.local/state/window-layout/qa/rust-parity"
 mkdir -p -m 700 "$WL_EVIDENCE_DIR"
@@ -19,10 +19,12 @@ python3 -u tests/e2e/nested.py mixed 1
 
 - `parity`: scoped `--file`/`--ws`, identical preview and spawned argv, unchanged excluded window, no dry-run side effects, and an impossible geometry negative control for exactly one retry.
 - `late` and `cap`: real CLI `login` with delayed monitors and the real 90-second cap. Notifications are intercepted in scratch only. `cap` does not click the offer.
-- `ws5`: the 18 retained-window and cold cases, with exact rectangles, retained PIDs, restored monitor views and no strays.
+- `ws5`: the 18 retained-window and cold cases, with exact rectangles, retained PIDs, restored monitor views and no strays. Two warm repairs sample every already-correct retained tile during thaw; private JSONL logs record each sample.
 - `compat`: compares Python and Rust status on the **same scratch copy** of the owner's freezes and autosaves, checks the status inode, and exercises the `window-layout` symlink with the bar's exact CLI flags. The copied browser snapshots are never thawed.
 
 The runner uses a private runtime, HOME, state, Wayland sockets, notification shim and nonexistent session bus. It checks the compositor PID and private socket before IPC, passes only scratch profiles to Chromium, and lets the kernel assign DevTools ports. Its cleanup only signals nonce-verified child PIDs. Never point it at the owner's actual display or override its state sandbox. Test output is private (`umask 077`); without `WL_EVIDENCE_DIR`, logs live under the scratch path printed at startup.
+
+The synthetic fuzzy-title fixtures are shared by the core Rust tests and `python3 tests/e2e/title-oracle.py`, which executes the reference Python cold-start ranking expression.
 
 ## Separate read-only owner proof
 
@@ -32,4 +34,4 @@ From an owner shell with the real `HYPRLAND_INSTANCE_SIGNATURE` and runtime dir 
 python3 tests/e2e/owner-preview.py
 ```
 
-This alone uses the owner compositor and explicitly sets `XDG_STATE_HOME=/home/sigma/.local/state`. It only issues `hyprctl clients -j`, `hyprctl getoption animations:enabled`, and both implementations' dry-run commands. It refuses to run if the saved Chromium window is not unequivocally retained, to avoid inspecting the owner's Chromium preferences. It compares both plans in memory and emits only digests and row outcomes, not raw argv or live window titles. Keep the before/after file manifests from the printed scratch path with the proof log. Redirect the proof log to scratch first so it cannot change a file under the state root during the measurement.
+This alone uses the owner compositor and explicitly sets `XDG_STATE_HOME="$HOME/.local/state"`. It only issues `hyprctl clients -j`, `hyprctl getoption animations:enabled`, and both implementations' dry-run commands. It refuses to run if the saved Chromium window is not unequivocally retained, to avoid inspecting the owner's Chromium preferences. It compares both plans in memory and emits only digests and row outcomes, not raw argv or live window titles. Keep the before/after file manifests from the printed scratch path with the proof log. Redirect the proof log to scratch first so it cannot change a file under the state root during the measurement.

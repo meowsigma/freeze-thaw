@@ -6,3 +6,4 @@ pub mod planner;
 pub mod snss;
 pub mod status;
 pub mod store;
+pub mod thaw;

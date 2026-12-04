@@ -1,0 +1,6 @@
+[
+ {"saved":["✓ Invoice Archive - 2025", "⏳ Invoice Review - 2025"],"live":[["0xa","Invoice Review - 2026"],["0xb","Invoice Archive - 2026"]],"expected":[1,0]},
+ {"saved":["Same", "Same"],"live":[["0x0a","same"],["0x0b","SAME"]],"expected":[1,0]},
+ {"saved":["Café — rédaction", "Résumé — rédaction", "Other"],"live":[["0xa","RÉSUMÉ — édition"],["0xb","CAFÉ — édition"]],"expected":[1,0,null]},
+ {"saved":["tide", "diet"],"live":[["0xa","diet"],["0xb","tile"]],"expected":[1,0]}
+]

@@ -8,13 +8,12 @@ use freeze_thaw_core::{
     backend::Backend,
     matching::{browser_family, pair},
     model::{Monitor, Snapshot, Window, launchable, sort_windows, tracked},
+    thaw::{Decision, display_arg, short_title, url_caption},
 };
-use regex_lite::{Captures, Regex};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     path::Path,
-    sync::LazyLock,
 };
 
 #[derive(Clone, Debug)]
@@ -243,6 +242,13 @@ impl ThawPlan {
             sessions,
         }
     }
+    pub(crate) fn decision(&self, i: usize) -> Decision<&Launch> {
+        Decision::new(self.matched[i], || {
+            self.launches
+                .get(&i)
+                .ok_or_else(|| self.reasons[&i].clone())
+        })
+    }
     pub fn preview(&self, path: &Path, snapshot: &Snapshot) -> Value {
         let missing: BTreeSet<_> = self
             .saved
@@ -294,11 +300,11 @@ impl ThawPlan {
                 title.clone_from(&e.class);
             }
             let mut row = json!({"workspace":e.workspace,"monitor":monitor,"at":e.at,"size":e.size,"class":e.class,"title":title});
-            if let Some(j) = self.matched[i] {
+            if let Decision::Retain(j) = self.decision(i) {
                 let c = &self.baseline[j];
                 row["action"] = json!("already_open");
                 row["current"] = json!({"workspace":c.workspace,"monitor":name(c.monitor),"at":c.at,"size":c.size});
-            } else if let Some(l) = self.launches.get(&i) {
+            } else if let Decision::Launch(l) = self.decision(i) {
                 row["action"] = json!("will_relaunch");
                 row["launch"] = l.preview();
             } else {
@@ -359,57 +365,6 @@ impl ThawPlan {
         warnings.retain(|w| seen.insert(w.clone()));
         json!({"source":{"file":path,"saved":snapshot.saved,"name":snapshot.name,"age_seconds":age},"windows":windows,"missing_monitors":missing,"warnings":warnings})
     }
-}
-
-static URL: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"(?i)\b(?:[a-z][a-z0-9+.-]*://|data:)[^\s\x22'<>]+"#).unwrap());
-fn url_caption(s: &str) -> String {
-    let Some((scheme, rest)) = s.split_once(':') else {
-        return "[URL]".into();
-    };
-    if let Some(rest) = rest.strip_prefix("//") {
-        let host = rest
-            .split(['/', '?', '#'])
-            .next()
-            .unwrap_or_default()
-            .rsplit('@')
-            .next()
-            .unwrap_or_default();
-        if let Some(host) = host.strip_prefix('[') {
-            return host
-                .split_once(']')
-                .map_or_else(|| "[URL]".into(), |(h, _)| h.to_lowercase());
-        }
-        let host = host.split(':').next().unwrap_or_default();
-        if !host.is_empty() {
-            return host.to_lowercase();
-        }
-    }
-    format!("{}:", scheme.to_ascii_lowercase())
-}
-fn short_title(s: &str, limit: usize) -> String {
-    URL.replace_all(s, |c: &Captures| url_caption(&c[0]))
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .chars()
-        .take(limit)
-        .collect()
-}
-fn display_arg(s: &str) -> String {
-    URL.replace_all(s, |c: &Captures| {
-        let s = &c[0];
-        if s.contains(['?', '#'])
-            || s.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("data:"))
-            || s.split_once("://")
-                .is_some_and(|(_, a)| a.split('/').next().is_some_and(|a| a.contains('@')))
-        {
-            format!("<{}: redacted URL>", url_caption(s))
-        } else {
-            s.into()
-        }
-    })
-    .into_owned()
 }
 
 #[cfg(test)]

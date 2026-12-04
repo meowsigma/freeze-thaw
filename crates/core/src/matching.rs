@@ -117,10 +117,7 @@ pub fn norm_title(t: &str) -> &str {
 }
 pub fn same_title(a: &Window, b: &Window) -> bool {
     let a = norm_title(&a.title);
-    !matches!(
-        a.to_lowercase().as_str(),
-        "" | "foot" | "sigma@sigma-ball:~" | "new tab"
-    ) && a == norm_title(&b.title)
+    !generic_title(a) && a == norm_title(&b.title)
 }
 pub fn pair(saved: &[Window], live: &[Window]) -> Vec<Option<usize>> {
     let mut scores = vec![];
@@ -182,5 +179,123 @@ mod generic_title_tests {
         assert!(generic_title("New Tab"));
         assert!(!generic_title("Spend | Google AI Studio"));
         assert!(!generic_title("mail me @ home: soon"));
+    }
+}
+
+/// Python difflib.SequenceMatcher(None, a, b), including its default autojunk rule.
+pub fn sequence_ratio(a: &str, b: &str) -> f64 {
+    use std::collections::HashMap;
+    let (a, b): (Vec<_>, Vec<_>) = (a.chars().collect(), b.chars().collect());
+    if a.is_empty() && b.is_empty() {
+        return 1.0;
+    }
+    let mut by_char = HashMap::<_, Vec<_>>::new();
+    for (i, c) in b.iter().enumerate() {
+        by_char.entry(c).or_default().push(i);
+    }
+    if b.len() >= 200 {
+        by_char.retain(|_, v| v.len() <= b.len() / 100 + 1);
+    }
+    let mut todo = vec![(0, a.len(), 0, b.len())];
+    let mut matched = 0;
+    while let Some((alo, ahi, blo, bhi)) = todo.pop() {
+        let (mut i, mut j, mut best) = (alo, blo, 0);
+        let mut preceding = HashMap::new();
+        for (ai, c) in a.iter().enumerate().take(ahi).skip(alo) {
+            let mut current = HashMap::new();
+            if let Some(indices) = by_char.get(c) {
+                for &bj in indices
+                    .iter()
+                    .skip_while(|&&x| x < blo)
+                    .take_while(|&&x| x < bhi)
+                {
+                    let count = preceding.get(&bj).copied().unwrap_or(0) + 1;
+                    current.insert(bj + 1, count);
+                    if count > best {
+                        (i, j, best) = (ai + 1 - count, bj + 1 - count, count);
+                    }
+                }
+            }
+            preceding = current;
+        }
+        // Popular characters are omitted as seeds but still extend a match.
+        while i > alo && j > blo && a[i - 1] == b[j - 1] {
+            i -= 1;
+            j -= 1;
+            best += 1;
+        }
+        while i + best < ahi && j + best < bhi && a[i + best] == b[j + best] {
+            best += 1;
+        }
+        if best != 0 {
+            matched += best;
+            if alo < i && blo < j {
+                todo.push((alo, i, blo, j));
+            }
+            if i + best < ahi && j + best < bhi {
+                todo.push((i + best, ahi, j + best, bhi));
+            }
+        }
+    }
+    2.0 * matched as f64 / (a.len() + b.len()) as f64
+}
+
+/// Pair startup windows by fuzzy title, saved order, then descending address (Python ties).
+pub fn pair_startup_titles(saved: &[&str], live: &[(&str, &str)]) -> Vec<Option<usize>> {
+    let saved: Vec<_> = saved
+        .iter()
+        .map(|t| norm_title(t).trim().to_lowercase())
+        .collect();
+    let titles: Vec<_> = live
+        .iter()
+        .map(|(_, t)| norm_title(t).trim().to_lowercase())
+        .collect();
+    let mut pairs = Vec::new();
+    for (i, a) in saved.iter().enumerate() {
+        for (j, b) in titles.iter().enumerate() {
+            pairs.push((sequence_ratio(a, b), i, live[j].0, j));
+        }
+    }
+    pairs.sort_by(|a, b| {
+        b.0.total_cmp(&a.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| b.2.cmp(a.2))
+    });
+    let mut out = vec![None; saved.len()];
+    let mut used = HashSet::new();
+    for (_, i, _, j) in pairs {
+        if out[i].is_none() && used.insert(j) {
+            out[i] = Some(j);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod startup_tests {
+    use super::*;
+    #[derive(serde::Deserialize)]
+    struct Case<'a> {
+        #[serde(borrow)]
+        saved: Vec<&'a str>,
+        #[serde(borrow)]
+        live: Vec<(&'a str, &'a str)>,
+        expected: Vec<Option<usize>>,
+    }
+    #[test]
+    fn matches_python_cold_start_fixture() {
+        let cases: Vec<Case<'_>> =
+            serde_json::from_str(include_str!("../../../tests/e2e/title-pairs.json")).unwrap();
+        for c in cases {
+            assert_eq!(pair_startup_titles(&c.saved, &c.live), c.expected);
+        }
+    }
+    #[test]
+    fn sequence_matcher_order_and_popular_character_rules() {
+        assert_eq!(sequence_ratio("tide", "diet"), 0.25);
+        assert_eq!(sequence_ratio("diet", "tide"), 0.5);
+        assert_eq!(sequence_ratio("", ""), 1.0);
+        assert_eq!(sequence_ratio("xaaa", &"a".repeat(200)), 0.0);
+        assert_eq!(sequence_ratio("aaaa", &"a".repeat(200)), 8.0 / 204.0);
     }
 }
