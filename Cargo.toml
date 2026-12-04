@@ -1,0 +1,18 @@
+[workspace]
+resolver = "2"
+members = ["crates/core", "crates/backend-hyprland", "crates/cli"]
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+[workspace.dependencies]
+anyhow = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+shlex = "1"
+freeze-thaw-core = { path = "crates/core" }
+freeze-thaw-hyprland = { path = "crates/backend-hyprland" }
+[profile.release]
+strip = true
+lto = "thin"

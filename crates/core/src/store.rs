@@ -1,0 +1,301 @@
+use crate::model::Snapshot;
+use anyhow::{Context, Result, bail};
+use chrono::{DateTime, Duration, Local, NaiveDateTime, TimeZone};
+use serde::{Serialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+use std::{
+    collections::HashSet,
+    fs,
+    io::ErrorKind,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+const STAMP: &str = "%Y%m%d-%H%M%S";
+const SAVED: &str = "%F %T";
+static SEQ: AtomicU64 = AtomicU64::new(0);
+#[derive(Clone)]
+pub struct Store {
+    pub root: PathBuf,
+}
+impl Store {
+    pub fn new(root: PathBuf) -> Self {
+        Self { root }
+    }
+    pub fn path(&self, name: &str) -> PathBuf {
+        self.root.join(name)
+    }
+    pub fn text(&self, name: &str) -> String {
+        fs::read_to_string(self.path(name)).unwrap_or_default()
+    }
+    pub fn get<T: DeserializeOwned>(&self, name: &str) -> Option<T> {
+        load(&self.path(name))
+    }
+    pub fn clear(&self, name: &str) -> Result<()> {
+        remove(&self.path(name))
+    }
+    pub fn set(&self, name: &str, text: &str) -> Result<()> {
+        write(&self.path(name), text.as_bytes())
+    }
+    pub fn put(&self, name: &str, value: &impl Serialize) -> Result<()> {
+        save(&self.path(name), value)
+    }
+    pub fn list(&self, folder: &str) -> Vec<PathBuf> {
+        let mut files: Vec<_> = fs::read_dir(self.path(folder))
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .filter(|e| {
+                e.file_type().is_ok_and(|k| k.is_file())
+                    && e.path().extension().is_some_and(|x| x == "json")
+            })
+            .map(|e| e.path())
+            .collect();
+        files.sort();
+        files
+    }
+    pub fn source(&self) -> Option<PathBuf> {
+        self.safe(Path::new(self.text("current").trim()))
+            .ok()
+            .or_else(|| self.list("freezes").pop())
+            .or_else(|| self.list("autosaves").pop())
+    }
+    pub fn safe(&self, path: &Path) -> Result<PathBuf> {
+        let canonical = path
+            .canonicalize()
+            .context("snapshot file does not exist")?;
+        for folder in ["freezes", "autosaves"] {
+            if let Ok(dir) = self.path(folder).canonicalize()
+                && canonical.parent() == Some(&dir)
+                && canonical.is_file()
+                && canonical.extension().is_some_and(|x| x == "json")
+            {
+                return Ok(canonical);
+            }
+        }
+        bail!("snapshot is not in freezes/ or autosaves/")
+    }
+    pub fn initialize(&self) -> Result<()> {
+        if self.path("freezes").is_dir() {
+            return Ok(());
+        }
+        fs::create_dir_all(self.path("autosaves"))?;
+        let mut legacy: Vec<_> = fs::read_dir(&self.root)?
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|s| s.starts_with("history-") && s.ends_with(".json"))
+            })
+            .collect();
+        legacy.sort();
+        legacy.extend(
+            ["layout.prev.json", "layout.undo.json", "layout.json"]
+                .map(|s| self.path(s))
+                .into_iter()
+                .filter(|p| p.is_file()),
+        );
+        let mut seen = HashSet::new();
+        for path in legacy {
+            fs::create_dir_all(self.path("legacy"))?;
+            fs::copy(&path, self.path("legacy").join(path.file_name().unwrap()))?;
+            if let Some(v) = load::<Value>(&path)
+                && let Some(saved) = v["saved"].as_str()
+                && seen.insert(v["windows"].to_string())
+                && let Ok(dt) = NaiveDateTime::parse_from_str(saved, SAVED)
+            {
+                let dest = self
+                    .path("autosaves")
+                    .join(format!("{}.json", dt.format(STAMP)));
+                if !dest.exists() {
+                    fs::copy(&path, &dest)?;
+                }
+            }
+            remove(&path)?;
+        }
+        fs::create_dir_all(self.path("freezes"))?;
+        Ok(())
+    }
+    pub fn snapshot(
+        &self,
+        folder: &str,
+        d: &Snapshot,
+        now: DateTime<Local>,
+        replace: Option<&Path>,
+    ) -> Result<PathBuf> {
+        let p = if let Some(p) = replace {
+            p.to_owned()
+        } else {
+            let mut stamp = now;
+            let mut p = self
+                .path(folder)
+                .join(format!("{}.json", stamp.format(STAMP)));
+            while p.exists() {
+                stamp += Duration::seconds(1);
+                p = self
+                    .path(folder)
+                    .join(format!("{}.json", stamp.format(STAMP)));
+            }
+            p
+        };
+        save(&p, d)?;
+        Ok(p)
+    }
+    pub fn freeze(&self, d: &Snapshot, now: DateTime<Local>) -> Result<()> {
+        let p = self.snapshot("freezes", d, now, None)?;
+        self.put("undo.json",&json!({"action":"freeze","file":p,"prev":self.text("current"),"when":now.format("%H:%M").to_string()}))?;
+        self.set("current", "")?;
+        let unnamed: Vec<_> = self
+            .list("freezes")
+            .into_iter()
+            .filter(|p| load::<Snapshot>(p).is_some_and(|s| s.name.unwrap_or_default().is_empty()))
+            .collect();
+        for p in unnamed.iter().take(unnamed.len().saturating_sub(15)) {
+            remove(p)?;
+        }
+        self.set("armed", "")?;
+        self.clear("pending-thaw")
+    }
+    pub fn autosave(&self, mut d: Snapshot, now: DateTime<Local>) -> Result<bool> {
+        let paths = self.list("autosaves");
+        let mut replace = None;
+        let selected = self
+            .source()
+            .filter(|_| !self.text("current").trim().is_empty());
+        if let Some(last) = paths.last() {
+            let age = now - stamp(last)?;
+            if let Some(prev) = load::<Snapshot>(last) {
+                let n = prev.windows.len();
+                let m = d.windows.len();
+                if m.saturating_mul(5) < n.saturating_mul(3)
+                    && n.saturating_sub(m) >= 2
+                    && fs::metadata(last)?
+                        .modified()?
+                        .elapsed()
+                        .is_ok_and(|v| v.as_secs() < 900)
+                {
+                    return Ok(false);
+                }
+                if age < Duration::minutes(10) && selected.as_ref() != Some(last) {
+                    d.name = prev.name;
+                    replace = Some(last.as_path());
+                }
+            }
+        }
+        self.snapshot("autosaves", &d, now, replace)?;
+        self.prune_autos(now, selected.as_deref())?;
+        Ok(true)
+    }
+    pub fn prune_autos(&self, now: DateTime<Local>, selected: Option<&Path>) -> Result<()> {
+        let all = self.list("autosaves");
+        let times = all.iter().map(|p| stamp(p)).collect::<Result<Vec<_>>>()?;
+        let keep: HashSet<_> = thin(
+            now,
+            &times,
+            all.iter().position(|p| Some(p.as_path()) == selected),
+        )
+        .into_iter()
+        .collect();
+        for (i, p) in all.iter().enumerate() {
+            if !keep.contains(&i) {
+                remove(p)?;
+            }
+        }
+        Ok(())
+    }
+    pub fn select(&self, file: &Path) -> Result<()> {
+        let file = self.safe(file)?;
+        anyhow::ensure!(load::<Snapshot>(&file).is_some(), "invalid snapshot");
+        self.put(
+            "undo.json",
+            &json!({"action":"use","prev":self.text("current")}),
+        )?;
+        if self.list("freezes").last() == Some(&file) {
+            self.set("current", "")
+        } else {
+            self.set("current", &file.to_string_lossy())
+        }
+    }
+    pub fn undo(&self) -> Result<String> {
+        let Some(v) = self.get::<Value>("undo.json") else {
+            return Ok("nothing to undo".into());
+        };
+        let message = match v["action"].as_str() {
+            Some("freeze") => {
+                if let Some(file) = v["file"]
+                    .as_str()
+                    .and_then(|p| self.safe(Path::new(p)).ok())
+                    && file.parent() == Some(self.path("freezes").as_path())
+                {
+                    remove(&file)?;
+                }
+                format!("removed the {} freeze", v["when"].as_str().unwrap_or(""))
+            }
+            Some("use") => "switched back".into(),
+            _ => return Ok("nothing to undo".into()),
+        };
+        self.set("current", v["prev"].as_str().unwrap_or(""))?;
+        self.clear("undo.json")?;
+        Ok(message)
+    }
+}
+fn stamp(p: &Path) -> Result<DateTime<Local>> {
+    if let Some(s) = p.file_stem().and_then(|s| s.to_str())
+        && let Ok(dt) = NaiveDateTime::parse_from_str(s, STAMP)
+        && let Some(dt) = Local.from_local_datetime(&dt).latest()
+    {
+        return Ok(dt);
+    }
+    Ok(fs::metadata(p)?.modified()?.into())
+}
+pub fn thin(now: DateTime<Local>, times: &[DateTime<Local>], chosen: Option<usize>) -> Vec<usize> {
+    let mut indices: Vec<_> = (0..times.len()).collect();
+    indices.sort_by_key(|&i| std::cmp::Reverse(times[i]));
+    let mut hours = HashSet::new();
+    let mut days = HashSet::new();
+    let mut keep = vec![];
+    for i in indices {
+        let age = now - times[i];
+        let bucket = if age < Duration::hours(1) {
+            true
+        } else if age < Duration::hours(7) {
+            hours.insert(age.num_hours())
+        } else if age < Duration::days(6) {
+            days.insert(times[i].date_naive())
+        } else {
+            false
+        };
+        if bucket || chosen == Some(i) {
+            keep.push(i);
+        }
+    }
+    keep.sort_unstable();
+    keep
+}
+pub fn load<T: DeserializeOwned>(p: &Path) -> Option<T> {
+    serde_json::from_slice(&fs::read(p).ok()?).ok()
+}
+pub fn save(p: &Path, v: &impl Serialize) -> Result<()> {
+    write(p, &serde_json::to_vec_pretty(v)?)
+}
+fn write(p: &Path, bytes: &[u8]) -> Result<()> {
+    fs::create_dir_all(p.parent().context("no parent directory")?)?;
+    let tmp = p.with_extension(format!(
+        "tmp-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let result = fs::write(&tmp, bytes).and_then(|()| fs::rename(&tmp, p));
+    if result.is_err() {
+        let _ = remove(&tmp);
+    }
+    result.with_context(|| format!("writing {}", p.display()))
+}
+fn remove(p: &Path) -> Result<()> {
+    match fs::remove_file(p) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}

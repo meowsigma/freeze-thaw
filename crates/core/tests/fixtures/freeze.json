@@ -1,0 +1,209 @@
+{
+  "saved": "2026-12-03 15:58:29",
+  "windows": [
+    {
+      "class": "foot",
+      "title": "Example window 1",
+      "floating": false,
+      "at": [
+        12,
+        12
+      ],
+      "size": [
+        941,
+        1032
+      ],
+      "pid": 8001,
+      "address": "0x3e9",
+      "workspace": 1,
+      "monitor": 0,
+      "monitor_name": "HDMI-A-1",
+      "shell_cmd": "sh",
+      "cwd": "/home/example"
+    },
+    {
+      "class": "foot",
+      "title": "Example window 2",
+      "floating": false,
+      "at": [
+        967,
+        12
+      ],
+      "size": [
+        941,
+        1032
+      ],
+      "pid": 8002,
+      "address": "0x3ea",
+      "workspace": 1,
+      "monitor": 0,
+      "monitor_name": "HDMI-A-1",
+      "shell_cmd": "sh",
+      "cwd": "/home/example"
+    },
+    {
+      "class": "foot",
+      "title": "Example window 3",
+      "floating": false,
+      "at": [
+        2887,
+        12
+      ],
+      "size": [
+        461,
+        509
+      ],
+      "pid": 8003,
+      "address": "0x3eb",
+      "workspace": 2,
+      "monitor": 1,
+      "monitor_name": "DP-2",
+      "shell_cmd": "hermes --resume 20000101_000000_deadbeef",
+      "cwd": "/home/example"
+    },
+    {
+      "class": "foot",
+      "title": "Example window 4",
+      "floating": false,
+      "at": [
+        2887,
+        535
+      ],
+      "size": [
+        941,
+        509
+      ],
+      "pid": 8004,
+      "address": "0x3ec",
+      "workspace": 2,
+      "monitor": 1,
+      "monitor_name": "DP-2",
+      "shell_cmd": "hermes --resume 20000101_000000_deadbeef",
+      "cwd": "/home/example"
+    },
+    {
+      "class": "brave-origin",
+      "title": "Example window 5",
+      "floating": false,
+      "at": [
+        3852,
+        12
+      ],
+      "size": [
+        941,
+        509
+      ],
+      "pid": 8005,
+      "address": "0x3ed",
+      "workspace": 3,
+      "monitor": 2,
+      "monitor_name": "DP-3",
+      "cmd": [
+        "example-app"
+      ]
+    },
+    {
+      "class": "foot",
+      "title": "Example window 6",
+      "floating": false,
+      "at": [
+        3852,
+        535
+      ],
+      "size": [
+        466,
+        509
+      ],
+      "pid": 8006,
+      "address": "0x3ee",
+      "workspace": 3,
+      "monitor": 2,
+      "monitor_name": "DP-3",
+      "shell_cmd": "hermes --resume 20000101_000000_deadbeef",
+      "cwd": "/home/example"
+    },
+    {
+      "class": "foot",
+      "title": "Example window 7",
+      "floating": false,
+      "at": [
+        4807,
+        12
+      ],
+      "size": [
+        941,
+        1032
+      ],
+      "pid": 8007,
+      "address": "0x3ef",
+      "workspace": 3,
+      "monitor": 2,
+      "monitor_name": "DP-3",
+      "shell_cmd": "hermes --resume 20000101_000000_deadbeef",
+      "cwd": "/home/example"
+    },
+    {
+      "class": "foot",
+      "title": "Example window 8",
+      "floating": false,
+      "at": [
+        3362,
+        12
+      ],
+      "size": [
+        466,
+        509
+      ],
+      "pid": 8008,
+      "address": "0x3f0",
+      "workspace": 2,
+      "monitor": 1,
+      "monitor_name": "DP-2",
+      "shell_cmd": "hermes --resume 20000101_000000_deadbeef",
+      "cwd": "/home/example"
+    },
+    {
+      "class": "chromium",
+      "title": "Example window 9",
+      "floating": false,
+      "at": [
+        4332,
+        535
+      ],
+      "size": [
+        461,
+        509
+      ],
+      "pid": 8009,
+      "address": "0x3f1",
+      "workspace": 3,
+      "monitor": 2,
+      "monitor_name": "DP-3",
+      "cmd": [
+        "chromium"
+      ]
+    },
+    {
+      "class": "brave-origin",
+      "title": "Example window 10",
+      "floating": false,
+      "at": [
+        1932,
+        12
+      ],
+      "size": [
+        941,
+        1032
+      ],
+      "pid": 8010,
+      "address": "0x3f2",
+      "workspace": 2,
+      "monitor": 1,
+      "monitor_name": "DP-2",
+      "cmd": [
+        "example-app"
+      ]
+    }
+  ],
+  "name": "Example desktop"
+}
