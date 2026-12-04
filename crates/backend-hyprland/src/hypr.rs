@@ -1,0 +1,248 @@
+use anyhow::{Context, Result, ensure};
+use freeze_thaw_core::{
+    backend::{Backend, Placement},
+    model::{Monitor, Window, Workspace},
+    planner::Direction,
+};
+use serde::{Deserialize, de::DeserializeOwned};
+use serde_json::Value;
+use std::{
+    env, fs,
+    io::{Read, Write},
+    os::unix::net::UnixStream,
+    path::{Path, PathBuf},
+    thread,
+    time::{Duration, Instant},
+};
+
+pub struct Hyprland {
+    socket: PathBuf,
+}
+#[derive(Deserialize)]
+struct Client {
+    address: String,
+    mapped: bool,
+    class: String,
+    title: String,
+    floating: bool,
+    at: [i32; 2],
+    size: [i32; 2],
+    pid: i64,
+    workspace: Workspace,
+    monitor: i32,
+}
+impl Hyprland {
+    pub fn connect() -> Result<Self> {
+        let runtime = env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .or_else(|| {
+                fs::read_to_string("/proc/self/status")
+                    .ok()?
+                    .lines()
+                    .find_map(|l| {
+                        l.strip_prefix("Uid:")?
+                            .split_whitespace()
+                            .next()
+                            .map(|id| PathBuf::from(format!("/run/user/{id}")))
+                    })
+            })
+            .context("cannot locate XDG runtime directory")?
+            .join("hypr");
+        let socket = if let Some(sig) =
+            env::var_os("HYPRLAND_INSTANCE_SIGNATURE").filter(|s| !s.is_empty())
+        {
+            runtime.join(sig).join(".socket.sock")
+        } else {
+            fs::read_dir(&runtime)?
+                .filter_map(Result::ok)
+                .map(|e| e.path().join(".socket.sock"))
+                .filter_map(|p| Some((fs::metadata(&p).ok()?.modified().ok()?, p)))
+                .max()
+                .context("no Hyprland IPC sockets")?
+                .1
+        };
+        Ok(Self { socket })
+    }
+    fn ipc(&self, request: &str) -> Result<String> {
+        let mut s = UnixStream::connect(&self.socket)
+            .with_context(|| format!("connecting to {}", self.socket.display()))?;
+        let timeout = Some(Duration::from_secs(3));
+        s.set_read_timeout(timeout)?;
+        s.set_write_timeout(timeout)?;
+        s.write_all(request.as_bytes())?;
+        let mut reply = String::new();
+        s.read_to_string(&mut reply)?;
+        Ok(reply)
+    }
+    pub(crate) fn query<T: DeserializeOwned>(&self, cmd: &str) -> Result<T> {
+        serde_json::from_str(&self.ipc(&format!("j/{cmd}"))?)
+            .with_context(|| format!("decoding Hyprland {cmd}"))
+    }
+    fn control(&self, kind: &str, lua: &str) -> Result<()> {
+        let r = self.ipc(&format!("/{kind} {lua}"))?;
+        ensure!(r.trim() == "ok", "Hyprland {kind} {lua}: {}", r.trim());
+        Ok(())
+    }
+    pub(crate) fn lua(&self, lua: &str) -> Result<()> {
+        self.control("dispatch", lua)
+    }
+    pub(crate) fn animation(&self, on: bool) -> Result<()> {
+        self.control(
+            "eval",
+            &format!("hl.config({{ animations = {{ enabled = {on} }} }})"),
+        )
+    }
+    pub(crate) fn scope(&self, ws: i32, monitor: Option<&str>, move_workspace: bool) -> Result<()> {
+        if let Some(m) = monitor {
+            let m = quote(m);
+            if move_workspace
+                && self
+                    .workspaces()?
+                    .iter()
+                    .any(|w| w.id == ws && Some(w.monitor.as_str()) != monitor)
+            {
+                self.lua(&format!(
+                    r#"hl.dsp.workspace.move({{ workspace = "{ws}", monitor = {m} }})"#
+                ))?;
+            }
+            self.lua(&format!("hl.dsp.focus({{ monitor = {m} }})"))?;
+        }
+        self.lua(&format!(r#"hl.dsp.focus({{ workspace = "{ws}" }})"#))
+    }
+    pub(crate) fn focus(&self, address: &str) -> Result<()> {
+        self.lua(&format!("hl.dsp.focus({{ {} }})", selector(address)?))
+    }
+    pub(crate) fn settle(&self, ws: i32) -> Result<Vec<Window>> {
+        let start = Instant::now();
+        let mut previous = vec![];
+        let mut stable = 0;
+        loop {
+            let windows = self.windows()?;
+            let mut stamp: Vec<_> = windows
+                .iter()
+                .filter(|w| w.workspace == ws)
+                .map(|w| (&w.address, w.at, w.size, w.floating))
+                .collect();
+            stamp.sort_unstable();
+            let stamp: Vec<_> = stamp
+                .into_iter()
+                .map(|(a, x, y, z)| (a.clone(), x, y, z))
+                .collect();
+            stable = if previous == stamp { stable + 1 } else { 0 };
+            if stable >= 2 || start.elapsed() >= Duration::from_millis(900) {
+                return Ok(windows);
+            }
+            previous = stamp;
+            thread::sleep(Duration::from_millis(60));
+        }
+    }
+    pub fn status_inputs(&self) -> Result<(Vec<Window>, Vec<Monitor>)> {
+        Ok((
+            self.windows()?
+                .into_iter()
+                .filter(freeze_thaw_core::model::tracked)
+                .collect(),
+            self.monitors()?,
+        ))
+    }
+    pub(crate) fn focus_before(&self) -> Result<Option<String>> {
+        Ok(self.query::<Value>("activewindow")?["address"]
+            .as_str()
+            .map(str::to_owned)
+            .filter(|s| s != "0x0"))
+    }
+    pub(crate) fn scan(&self) -> Result<Vec<Window>> {
+        Ok(self
+            .query::<Vec<Client>>("clients")?
+            .into_iter()
+            .filter(|c| c.mapped)
+            .map(|c| Window {
+                class: c.class,
+                title: c.title,
+                address: c.address,
+                floating: c.floating,
+                at: c.at,
+                size: c.size,
+                pid: u32::try_from(c.pid).unwrap_or(0),
+                workspace: c.workspace.id,
+                monitor: c.monitor,
+                ..Default::default()
+            })
+            .collect())
+    }
+}
+pub(crate) fn quote(s: &str) -> String {
+    let mut out = String::from('"');
+    for c in s.chars() {
+        match c {
+            '\\' | '"' => {
+                out.push('\\');
+                out.push(c);
+            }
+            c if c.is_ascii_control() => {
+                out.push('\\');
+                out.push_str(&format!("{:03}", u32::from(c)));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+fn selector(addr: &str) -> Result<String> {
+    ensure!(
+        addr.strip_prefix("0x")
+            .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit())),
+        "invalid Hyprland address"
+    );
+    Ok(format!(r#"window="address:{addr}""#))
+}
+impl Backend for Hyprland {
+    fn windows(&self) -> Result<Vec<Window>> {
+        self.scan()
+    }
+    fn monitors(&self) -> Result<Vec<Monitor>> {
+        self.query("monitors")
+    }
+    fn workspaces(&self) -> Result<Vec<Workspace>> {
+        self.query("workspaces")
+    }
+    fn capture(&self, state: &Path, scope: &[i32]) -> Result<Vec<Window>> {
+        super::apps::capture(self, state, scope)
+    }
+    fn launch(&self, w: &Window) -> Result<Option<Window>> {
+        super::apps::launch(self, w)
+    }
+    fn place(&self, address: &str, placement: Placement<'_>) -> Result<()> {
+        let sel = selector(address)?;
+        match placement {
+            Placement::Float(on) => self.lua(&format!(
+                r#"hl.dsp.window.float({{ action = "{}", {sel} }})"#,
+                if on { "enable" } else { "disable" }
+            )),
+            Placement::Workspace(ws) => self.lua(&format!(
+                r#"hl.dsp.window.move({{ workspace = "{ws}", follow = false, {sel} }})"#
+            )),
+            Placement::Geometry { at: [x, y], size } => {
+                self.place(address, Placement::Resize(size))?;
+                self.lua(&format!(
+                    "hl.dsp.window.move({{ x = {x}, y = {y}, {sel} }})"
+                ))
+            }
+            Placement::Resize([x, y]) => self.lua(&format!(
+                "hl.dsp.window.resize({{ x = {x}, y = {y}, {sel} }})"
+            )),
+            Placement::Dock { beside, direction } => {
+                self.focus(beside)?;
+                let d = match direction {
+                    Direction::Right => "r",
+                    Direction::Down => "d",
+                    Direction::Left => "l",
+                    Direction::Up => "u",
+                };
+                self.lua(&format!(r#"hl.dsp.layout("preselect {d}")"#))?;
+                self.place(address, Placement::Float(false))
+            }
+        }
+    }
+}
