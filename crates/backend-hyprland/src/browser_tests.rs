@@ -1,4 +1,5 @@
-use crate::{browsers, snss};
+use crate::browsers;
+use freeze_thaw_core::{browser_capture::tab_title, snss};
 fn ints(xs: &[i32]) -> Vec<u8> {
     xs.iter().flat_map(|x| x.to_le_bytes()).collect()
 }
@@ -121,14 +122,14 @@ fn brave_is_relaunchable_and_replaces_old_urls_and_modes() {
 fn untitled_local_and_data_navigations_have_capture_keys() {
     use snss::Tab;
     assert_eq!(
-        browsers::tab_title(&Tab {
+        tab_title(&Tab {
             title: String::new(),
             url: "file:///path/File%20Proof.html".into()
         }),
         "File Proof"
     );
     assert_eq!(
-        browsers::tab_title(&Tab {
+        tab_title(&Tab {
             title: String::new(),
             url: "data:text/html,%3CTITLE%3EData%20Proof%3C/TITLE%3E".into()
         }),

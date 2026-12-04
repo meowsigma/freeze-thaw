@@ -17,3 +17,5 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace
+  installers:
+    uses: ./.github/workflows/artifacts.yml

@@ -13,3 +13,7 @@ freeze-thaw-core.workspace = true
 freeze-thaw-hyprland.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies.shlex]
 workspace = true
+[target.'cfg(windows)'.dependencies]
+freeze-thaw-windows = { path = "../backend-windows" }
+[target.'cfg(target_os = "macos")'.dependencies]
+freeze-thaw-macos = { path = "../backend-macos" }

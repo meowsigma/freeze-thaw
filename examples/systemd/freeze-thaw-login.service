@@ -1,0 +1,11 @@
+[Unit]
+Description=Offer to reopen missing Freeze & Thaw windows at desktop login
+PartOf=graphical-session.target
+After=graphical-session-pre.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/freeze-thaw login
+
+[Install]
+WantedBy=graphical-session.target

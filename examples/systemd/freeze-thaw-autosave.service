@@ -3,4 +3,4 @@ Description=Save the current Freeze & Thaw window layout
 
 [Service]
 Type=oneshot
-ExecStart=%h/.cargo/bin/freeze-thaw autosave --quiet
+ExecStart=%h/.local/bin/freeze-thaw autosave --quiet

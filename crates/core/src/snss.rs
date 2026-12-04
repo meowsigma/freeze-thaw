@@ -8,12 +8,12 @@ use std::{
 
 const MAX: u64 = 16 * 1024 * 1024;
 #[derive(Debug, Clone, Eq, PartialEq)]
-pub(crate) struct Tab {
+pub struct Tab {
     pub url: String,
     pub title: String,
 }
 #[derive(Debug, Clone, Eq, PartialEq)]
-pub(crate) struct Session {
+pub struct Session {
     pub tabs: Vec<Tab>,
     pub active: usize,
 }
@@ -53,7 +53,7 @@ fn navigation(d: &[u8]) -> Option<(i32, i32, Tab)> {
     let url = String::from_utf8_lossy(d.get(16..16 + len)?).into_owned();
     Some((tab, index, Tab { url, title }))
 }
-pub(crate) fn parse(mut d: &[u8]) -> Option<Vec<Session>> {
+pub fn parse(mut d: &[u8]) -> Option<Vec<Session>> {
     if d.get(..4)? != b"SNSS" || !matches!(i32_at(d, 4)?, 1 | 3) {
         return None;
     }
@@ -160,7 +160,7 @@ pub(crate) fn parse(mut d: &[u8]) -> Option<Vec<Session>> {
     )
 }
 
-pub(crate) fn session_windows(root: &Path, profile: Option<&str>) -> Vec<(String, Session)> {
+pub fn session_windows(root: &Path, profile: Option<&str>) -> Vec<(String, Session)> {
     let dirs = if let Some(p) = profile {
         vec![root.join(p)]
     } else {

@@ -8,5 +8,4 @@ pub use restore::Outcome;
 mod browser_tests;
 mod browsers;
 mod plan;
-mod snss;
 pub use plan::ThawPlan;

@@ -1,0 +1,10 @@
+# Windows desktop acceptance (manual, Surface Pro)
+
+CI runs unit tests and installs the x64 artifact, including `--version`, `status`, reinstall, checksum rejection, PATH registration, and uninstall. It does not create or move desktop windows. Use an expendable Windows account or a test machine for the following. Use a scratch `--state-dir` for every command, and do not freeze private windows.
+
+1. Install, open two clearly titled test windows (for instance separate Notepad documents), and run `freeze-thaw freeze --name demo`. Inspect the snapshot for full exe paths, commands where queryable, title, HWND, physical pixel geometry, `\\.\DISPLAY…`, and `win32_minimized` / `win32_maximized`. Verify taskbar, tool windows, and cloaked windows are absent.
+2. Move the windows, close a restorable app, and run `freeze-thaw thaw`. Check exe/title matching, successful launches, normal geometry, and the notes in `restore.log` for unidentifiable launches. Apps that hand off to a different process, packaged apps and elevated apps are best effort; the backend will not claim unrelated windows.
+3. Repeat with one external display at a different DPI, including a display left of the primary and a taskbar away from the bottom. Verify monitor device names and repeat normal/maximized/minimized round-trips. Unplug the second display and check that restored windows remain reachable.
+4. With a throwaway Chrome or Brave profile, create several uniquely titled HTTPS tabs, allow time for the browser to journal them, and freeze. Close the browser, thaw, then verify URL order and inspect browser profile metadata. Browser singleton handoff may open URLs without eligible Win32 geometry restoration. Tab capture is best effort and does not preserve the active tab on reopen.
+5. Verify `freeze --ws 2` and `thaw --ws 2` reject scoping, and confirm virtual desktops are not switched by thaw.
+6. From a saved copy of `install.ps1`, install `-Autosave`, then inspect the interactive per-user scheduled task and wait for a new autosave. Uninstall and verify the task, managed binary and managed user PATH entry are gone but snapshots remain.
