@@ -80,8 +80,26 @@ pub fn browser_title(s: &str) -> String {
     }
     s.to_lowercase()
 }
+/// Titles too generic to identify a window: empty, a bare terminal name, a blank browser tab,
+/// or a shell's default `user@host:path` prompt title.
+pub fn generic_title(t: &str) -> bool {
+    let t = t.trim().to_lowercase();
+    if matches!(t.as_str(), "" | "foot" | "new tab") {
+        return true;
+    }
+    match t.split_once('@') {
+        Some((user, rest)) => {
+            !user.is_empty()
+                && !user.contains(char::is_whitespace)
+                && rest.split_once(':').is_some_and(|(host, _)| {
+                    !host.is_empty() && !host.contains(char::is_whitespace)
+                })
+        }
+        None => false,
+    }
+}
 pub fn distinguishable(t: &str) -> bool {
-    !matches!(t, "" | "foot" | "new tab" | "sigma@sigma-ball:~")
+    !generic_title(t)
 }
 fn profiles_conflict(a: &Window, b: &Window) -> bool {
     ["browser_root", "browser_profile"].iter().any(|k| {
@@ -101,10 +119,7 @@ pub fn norm_title(t: &str) -> &str {
 }
 pub fn same_title(a: &Window, b: &Window) -> bool {
     let a = norm_title(&a.title);
-    !matches!(
-        a.to_lowercase().as_str(),
-        "" | "foot" | "new tab" | "sigma@sigma-ball:~"
-    ) && a.eq_ignore_ascii_case(norm_title(&b.title))
+    !generic_title(a) && a.eq_ignore_ascii_case(norm_title(&b.title))
 }
 pub fn pair(saved: &[Window], live: &[Window]) -> Vec<Option<usize>> {
     let mut scores = vec![];
@@ -155,4 +170,17 @@ pub fn pair(saved: &[Window], live: &[Window]) -> Vec<Option<usize>> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod generic_title_tests {
+    use super::generic_title;
+    #[test]
+    fn prompt_titles_are_generic() {
+        assert!(generic_title("alice@laptop:~"));
+        assert!(generic_title("bob@box:/srv/app"));
+        assert!(generic_title("New Tab"));
+        assert!(!generic_title("Spend | Google AI Studio"));
+        assert!(!generic_title("mail me @ home: soon"));
+    }
 }
