@@ -1,0 +1,137 @@
+use crate::{browsers, snss};
+fn ints(xs: &[i32]) -> Vec<u8> {
+    xs.iter().flat_map(|x| x.to_le_bytes()).collect()
+}
+fn record(out: &mut Vec<u8>, id: u8, data: &[u8]) {
+    out.extend(u16::try_from(data.len() + 1).unwrap().to_le_bytes());
+    out.push(id);
+    out.extend(data);
+}
+fn nav(out: &mut Vec<u8>, tab: i32, index: i32, url: &str, title: &str) {
+    let mut b = ints(&[tab, index, url.len() as i32]);
+    b.extend(url.as_bytes());
+    b.resize((b.len() + 3) & !3, 0);
+    let t: Vec<_> = title.encode_utf16().collect();
+    b.extend(ints(&[t.len() as i32]));
+    for ch in t {
+        b.extend(ch.to_le_bytes());
+    }
+    let mut pickle = ints(&[b.len() as i32]);
+    pickle.extend(b);
+    record(out, 6, &pickle);
+}
+#[test]
+fn parses_ordered_utf16_tabs_prunes_navigation_and_tolerates_partial_tail() {
+    let mut x = b"SNSS\x03\0\0\0".to_vec();
+    for (id, a) in [
+        (0, [5, 101]),
+        (0, [5, 103]),
+        (0, [6, 107]),
+        (0, [5, 110]),
+        (2, [101, 1]),
+        (2, [103, 0]),
+        (8, [5, 1]),
+    ] {
+        record(&mut x, id, &ints(&a));
+    }
+    nav(&mut x, 101, 0, "data:text/html,old", "Old");
+    nav(&mut x, 101, 1, "file:///example.htm", "Title Δ");
+    nav(&mut x, 103, 0, "data:text/html,new", "New");
+    record(&mut x, 7, &ints(&[101, 1]));
+    record(&mut x, 24, &ints(&[101, 0, 1]));
+    record(&mut x, 17, &ints(&[6]));
+    record(&mut x, 16, &ints(&[110]));
+    x.extend([20, 0, 6, 1]);
+    let r = snss::parse(&x).unwrap();
+    assert_eq!(r.len(), 1);
+    assert_eq!(r[0].active, 1);
+    assert_eq!(
+        r[0].tabs
+            .iter()
+            .map(|t| (t.url.as_str(), t.title.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            ("data:text/html,new", "New"),
+            ("file:///example.htm", "Title Δ")
+        ]
+    );
+}
+#[test]
+fn rejects_corrupt_header_and_complete_malformed_navigation() {
+    assert!(snss::parse(b"SNSS\x99\0\0\0").is_none());
+    let mut x = b"SNSS\x01\0\0\0".to_vec();
+    record(&mut x, 6, &ints(&[100, 0, 0]));
+    assert!(snss::parse(&x).is_none());
+}
+#[test]
+#[ignore = "requires approved local profiles; reads only session journals"]
+fn owner_snss_counts_only() {
+    let all: Vec<_> = browsers::profile_roots()
+        .into_iter()
+        .flat_map(|r| snss::session_windows(&r, None))
+        .collect();
+    let tabs: usize = all.iter().map(|(_, w)| w.tabs.len()).sum();
+    println!("SNSS windows: {}; tabs: {tabs}", all.len());
+    assert!(!all.is_empty());
+}
+#[test]
+fn brave_is_relaunchable_and_replaces_old_urls_and_modes() {
+    let mut w = freeze_thaw_core::model::Window {
+        class: "Brave".into(),
+        cmd: Some(
+            [
+                "brave",
+                "--user-data-dir=/wrong-default",
+                "--user-data-dir=/previous",
+                "--profile-directory",
+                "Profile 1",
+                "--restore-last-session",
+                "--ozone-platform=wayland",
+                "https://old.invalid/",
+            ]
+            .map(str::to_owned)
+            .to_vec(),
+        ),
+        ..Default::default()
+    };
+    w.extra.insert(
+        "tabs".into(),
+        serde_json::json!(["data:text/html,new", "file:///example.htm"]),
+    );
+    assert_eq!(
+        browsers::launch_args(
+            &w,
+            &browsers::profile(&w, false).unwrap(),
+            browsers::Mode::Window
+        )
+        .unwrap(),
+        [
+            "brave",
+            "--ozone-platform=wayland",
+            "--class=Brave",
+            "--user-data-dir=/previous",
+            "--profile-directory=Profile 1",
+            "--new-window",
+            "data:text/html,new",
+            "file:///example.htm"
+        ]
+    );
+}
+#[test]
+fn untitled_local_and_data_navigations_have_capture_keys() {
+    use snss::Tab;
+    assert_eq!(
+        browsers::tab_title(&Tab {
+            title: String::new(),
+            url: "file:///path/File%20Proof.html".into()
+        }),
+        "File Proof"
+    );
+    assert_eq!(
+        browsers::tab_title(&Tab {
+            title: String::new(),
+            url: "data:text/html,%3CTITLE%3EData%20Proof%3C/TITLE%3E".into()
+        }),
+        "Data Proof"
+    );
+}

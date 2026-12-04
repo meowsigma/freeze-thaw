@@ -137,12 +137,19 @@ impl Hyprland {
         }
     }
     pub fn status_inputs(&self) -> Result<(Vec<Window>, Vec<Monitor>)> {
-        Ok((
-            self.windows()?
-                .into_iter()
-                .filter(freeze_thaw_core::model::tracked)
-                .collect(),
-            self.monitors()?,
+        let mut live: Vec<_> = self
+            .windows()?
+            .into_iter()
+            .filter(freeze_thaw_core::model::tracked)
+            .collect();
+        crate::browsers::add_identities(&mut live);
+        Ok((live, self.monitors()?))
+    }
+    pub(crate) fn shortcut(&self, addr: &str, key: &str) -> Result<()> {
+        self.lua(&format!(
+            "hl.dsp.send_shortcut({{ mods = \"CTRL\", key = {}, {} }})",
+            quote(key),
+            selector(addr)?
         ))
     }
     pub(crate) fn focus_before(&self) -> Result<Option<String>> {
@@ -211,7 +218,8 @@ impl Backend for Hyprland {
         super::apps::capture(self, state, scope)
     }
     fn launch(&self, w: &Window) -> Result<Option<Window>> {
-        super::apps::launch(self, w)
+        let mut launches = crate::browsers::Launches::new(&self.windows()?);
+        super::apps::launch(self, w, &mut launches)
     }
     fn place(&self, address: &str, placement: Placement<'_>) -> Result<()> {
         let sel = selector(address)?;

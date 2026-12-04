@@ -1,8 +1,11 @@
-use crate::Hyprland;
+use crate::{
+    Hyprland,
+    browsers::{self, Launches},
+};
 use anyhow::{Context, Result, ensure};
 use freeze_thaw_core::{
     backend::Backend,
-    matching::{class_alias, same_title},
+    matching::class_key,
     model::{Window, Workspace, tracked},
     store::{load, save},
 };
@@ -15,12 +18,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-fn home() -> PathBuf {
+pub(crate) fn home() -> PathBuf {
     env::var_os("HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/"))
 }
-fn proc(pid: u32, name: &str) -> PathBuf {
+pub(crate) fn proc(pid: u32, name: &str) -> PathBuf {
     PathBuf::from(format!("/proc/{pid}/{name}"))
 }
 fn text(p: &Path) -> String {
@@ -35,7 +38,7 @@ fn children(pid: u32) -> Vec<u32> {
 fn comm(pid: u32) -> String {
     text(&proc(pid, "comm")).trim().into()
 }
-fn argv(pid: u32) -> Vec<String> {
+pub(crate) fn argv(pid: u32) -> Vec<String> {
     let s = text(&proc(pid, "cmdline"));
     let args: Vec<_> = s
         .trim_end_matches('\0')
@@ -45,7 +48,7 @@ fn argv(pid: u32) -> Vec<String> {
         .collect();
     normalize_argv(args)
 }
-fn normalize_argv(args: Vec<String>) -> Vec<String> {
+pub(crate) fn normalize_argv(args: Vec<String>) -> Vec<String> {
     if args.len() == 1 && args[0].contains(' ') {
         shlex::split(&args[0]).unwrap_or(args)
     } else {
@@ -97,7 +100,7 @@ fn hermes(title: &str) -> Option<String> {
             .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b)))
     .then_some(sid)
 }
-fn proc_key(pid: u32) -> String {
+pub(crate) fn proc_key(pid: u32) -> String {
     let s = text(&proc(pid, "stat"));
     let start = s
         .rsplit_once(')')
@@ -185,47 +188,28 @@ pub(crate) fn capture(h: &Hyprland, state: &Path, scope: &[i32]) -> Result<Vec<W
     if !cache.is_empty() || cache_path.exists() {
         save(&cache_path, &cache)?;
     }
+    browsers::capture_browser_tabs(&mut wins);
     Ok(wins)
 }
-fn browser(class: &str) -> bool {
-    let c = class.to_ascii_lowercase();
-    [
-        "brave",
-        "chromium",
-        "chrome",
-        "vivaldi",
-        "firefox",
-        "microsoft-edge",
-        "opera",
-    ]
-    .iter()
-    .any(|k| c.contains(k))
+pub(crate) fn spawn(mut command: Command) -> Result<u32> {
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("spawning saved command")?;
+    let pid = child.id();
+    thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(pid)
 }
-
-// TODO(SNSS): Add per-profile Session_/Tabs_ parsing and correlate browser windows to
-// SNSS window IDs before populating `tabs`; then use the URLs for deterministic reopen.
-fn tab_urls(w: &Window) -> Vec<&str> {
-    w.extra
-        .get("tabs")
-        .and_then(|v| v.as_array())
-        .into_iter()
-        .flatten()
-        .filter_map(|v| v.as_str())
-        .filter(|s| {
-            ["https://", "http://", "file://", "chrome://", "about:"]
-                .iter()
-                .any(|p| s.starts_with(p))
-        })
-        .collect()
-}
-
-pub(crate) fn launch(h: &Hyprland, w: &Window) -> Result<Option<Window>> {
+pub(crate) fn launch(h: &Hyprland, w: &Window, owned: &mut Launches) -> Result<Option<Window>> {
     let before = h.windows()?;
     let known: HashSet<_> = before.iter().map(|c| c.address.as_str()).collect();
     let foot = w.class == "foot";
-    let web = browser(&w.class);
     let args = normalize_argv(w.cmd.clone().unwrap_or_default());
-    let mut command = if foot {
+    let command = if foot {
         let mut c = Command::new("foot");
         if !args.is_empty() {
             c.args(&args[1..]);
@@ -250,55 +234,28 @@ pub(crate) fn launch(h: &Hyprland, w: &Window) -> Result<Option<Window>> {
         };
         let mut c = Command::new(bin);
         c.args(&args[1..]);
-        if web {
-            c.arg("--new-window").args(tab_urls(w));
-        }
         c
     };
-    // Browser windows can map behind our backs through the original process. Stage them on
-    // a fresh workspace and never claim an unmatched window merely because its class matches.
-    let target = if web {
-        let occupied: HashSet<_> = h.workspaces()?.into_iter().map(|w| w.id).collect();
-        let id = (2_147_000_000..2_147_001_000)
-            .find(|id| !occupied.contains(id) && *id != w.workspace)
-            .context("no free browser staging workspace")?;
-        h.scope(id, None, false)?;
-        id
-    } else {
-        w.workspace
-    };
     ensure!(
-        h.query::<Workspace>("activeworkspace")?.id == target,
+        h.query::<Workspace>("activeworkspace")?.id == w.workspace,
         "active workspace changed before launch"
     );
-    let mut child = command
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .context("spawning saved command")?;
-    let pid = child.id();
-    thread::spawn(move || {
-        let _ = child.wait();
-    });
+    let pid = spawn(command)?;
+    owned.track(pid);
     let start = Instant::now();
-    while start.elapsed() < Duration::from_secs(if web { 12 } else { 8 }) {
+    while start.elapsed() < Duration::from_secs(8) {
         let mut matches = h.windows()?.into_iter().filter(|c| {
-            c.workspace == target
+            c.workspace == w.workspace
                 && !known.contains(c.address.as_str())
-                && class_alias(&c.class) == class_alias(&w.class)
-                && (if foot {
-                    c.pid == pid
-                } else if web {
-                    same_title(w, c)
-                } else {
-                    c.pid == pid || same_title(w, c)
-                })
+                && class_key(&c.class) == class_key(&w.class)
+                && owned.owns(c)
+                && c.pid == pid
         });
-        if let Some(m) = matches.next()
+        if let Some(w) = matches.next()
             && matches.next().is_none()
         {
-            return Ok(Some(m));
+            owned.pick(&w.address);
+            return Ok(Some(w));
         }
         thread::sleep(Duration::from_millis(100));
     }

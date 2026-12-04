@@ -4,3 +4,7 @@ mod hypr;
 mod restore;
 pub use hypr::Hyprland;
 pub use restore::Outcome;
+#[cfg(test)]
+mod browser_tests;
+mod browsers;
+mod snss;

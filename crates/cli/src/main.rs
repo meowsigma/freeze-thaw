@@ -186,7 +186,10 @@ mod platform {
             .with_context(|| format!("invalid snapshot {}", path.display()))?;
         sort_windows(&mut d.windows);
         let out = h.restore(&d.windows, ws)?;
-        s.put("last-thaw.json", &json!({"at":epoch(),"items":out.items}))?;
+        s.put(
+            "last-thaw.json",
+            &json!({"at":epoch(),"items":out.items,"layout":out.layout}),
+        )?;
         s.set("restore.log", &out.diagnostics.join("\n"))?;
         s.set("armed", &boot()?)?;
         s.set("no-autosave-until", &(epoch() + 300.0).to_string())?;
@@ -350,5 +353,32 @@ mod platform {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn legacy_name_accepts_restore_alias_with_workspace_scope_and_quiet() {
+        let cli = Cli::try_parse_from([
+            "window-layout",
+            "restore",
+            "--ws",
+            "2,7",
+            "--file",
+            "fixture.json",
+            "--quiet",
+        ])
+        .unwrap();
+        assert!(cli.quiet);
+        assert!(
+            matches!(cli.command,Some(Verb::Thaw{ws,file:Some(file),path:None}) if ws==[2,7]&&file==std::path::Path::new("fixture.json"))
+        );
+    }
+    #[test]
+    fn workspace_filter_never_silently_broadens_scope() {
+        assert!(Cli::try_parse_from(["freeze-thaw", "thaw", "--ws", "7,nope"]).is_err());
+        assert!(Cli::try_parse_from(["freeze-thaw", "thaw", "--ws=0"]).is_err());
     }
 }

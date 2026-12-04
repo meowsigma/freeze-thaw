@@ -1,0 +1,607 @@
+use crate::{
+    Hyprland,
+    apps::{argv, home, normalize_argv, proc, proc_key, spawn},
+    snss,
+};
+use anyhow::{Context, Result, ensure};
+use freeze_thaw_core::{
+    backend::Backend,
+    matching::{BROWSER_ROOTS, browser_family, browser_title, class_key, distinguishable},
+    model::{Window, Workspace},
+};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    env, fs,
+    path::{Path, PathBuf},
+    process::Command,
+    thread,
+    time::{Duration, Instant},
+};
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub(crate) struct Profile {
+    root: PathBuf,
+    name: Option<String>,
+}
+fn config() -> PathBuf {
+    env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home().join(".config"))
+}
+#[cfg(test)]
+pub(crate) fn profile_roots() -> Vec<PathBuf> {
+    BROWSER_ROOTS
+        .iter()
+        .map(|(_, r)| config().join(r))
+        .collect()
+}
+fn flag<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
+    args.iter()
+        .enumerate()
+        .skip(1)
+        .take_while(|(_, a)| a.as_str() != "--")
+        .filter_map(|(i, a)| {
+            if a == name {
+                args.get(i + 1)
+                    .filter(|s| !s.starts_with("--"))
+                    .map(String::as_str)
+            } else {
+                a.strip_prefix(name)?.strip_prefix('=')
+            }
+        })
+        .last()
+}
+fn meta<'a>(w: &'a Window, k: &str) -> Option<&'a str> {
+    w.extra.get(k)?.as_str().filter(|s| !s.is_empty())
+}
+pub(crate) fn profile(w: &Window, live: bool) -> Option<Profile> {
+    let args = normalize_argv(w.cmd.clone().unwrap_or_default());
+    let family = browser_family(w).or_else(|| {
+        let copy = Window {
+            class: w.class.clone(),
+            cmd: Some(args.clone()),
+            ..Default::default()
+        };
+        browser_family(&copy)
+    })?;
+    let relative = BROWSER_ROOTS.iter().find(|(k, _)| *k == family)?.1;
+    let fields = if live {
+        fs::read(proc(w.pid, "environ")).ok().unwrap_or_default()
+    } else {
+        vec![]
+    };
+    let fields = String::from_utf8_lossy(&fields);
+    let get = |k: &str| {
+        fields
+            .split('\0')
+            .filter_map(|e| e.split_once('='))
+            .find_map(|(key, v)| (key == k && !v.is_empty()).then_some(v))
+    };
+    let mut root = meta(w, "browser_root")
+        .or_else(|| flag(&args, "--user-data-dir"))
+        .or_else(|| get("CHROME_USER_DATA_DIR"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            get("CHROME_CONFIG_HOME")
+                .or_else(|| get("XDG_CONFIG_HOME"))
+                .map(PathBuf::from)
+                .unwrap_or_else(config)
+                .join(relative)
+        });
+    if let Ok(path) = root.strip_prefix("~") {
+        root = home().join(path);
+    }
+    if !root.is_absolute() && live {
+        root = fs::read_link(proc(w.pid, "cwd")).ok()?.join(root);
+    }
+    root = fs::canonicalize(&root)
+        .or_else(|_| std::path::absolute(&root))
+        .ok()?;
+    let name = meta(w, "browser_profile").or_else(|| flag(&args, "--profile-directory"));
+    if name.is_some_and(|s| {
+        s == "." || s == ".." || s.contains('/') || s.contains('\0') || s.is_empty()
+    }) {
+        return None;
+    }
+    Some(Profile {
+        root,
+        name: name.map(str::to_owned),
+    })
+}
+fn attach_profile(w: &mut Window, p: &Profile) {
+    w.extra.insert("browser_root".into(), json!(p.root));
+    if let Some(name) = &p.name {
+        w.extra.insert("browser_profile".into(), json!(name));
+    }
+}
+pub(crate) fn add_identities(wins: &mut [Window]) {
+    let mut args = HashMap::new();
+    for w in wins {
+        // Ignore most /proc records; executable lookup also supports custom Chromium classes.
+        let values = args.entry(w.pid).or_insert_with(|| argv(w.pid));
+        let original = w.cmd.replace(values.clone());
+        if let Some(p) = profile(w, true) {
+            attach_profile(w, &p);
+        } else {
+            w.cmd = original;
+        }
+    }
+}
+fn decode_percent(input: &str) -> String {
+    let mut decoded = vec![];
+    let mut i = 0;
+    while i < input.len() {
+        if input.as_bytes()[i] == b'%'
+            && let Some(hex) = input.get(i + 1..i + 3)
+            && let Ok(n) = u8::from_str_radix(hex, 16)
+        {
+            decoded.push(n);
+            i += 3;
+        } else {
+            decoded.push(input.as_bytes()[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
+}
+fn decode_file_title(url: &str) -> Option<String> {
+    let tail = url
+        .strip_prefix("file://")?
+        .split(['?', '#'])
+        .next()?
+        .rsplit('/')
+        .next()?;
+    Path::new(&decode_percent(tail))
+        .file_stem()?
+        .to_str()
+        .map(str::to_owned)
+}
+fn data_html_title(url: &str) -> Option<String> {
+    let (mime, body) = url.strip_prefix("data:")?.split_once(',')?;
+    if !matches!(mime, "text/html" | "text/html;charset=utf-8") || body.len() > 32768 {
+        return None;
+    }
+    let page = decode_percent(body);
+    let start = page.to_ascii_lowercase().find("<title>")? + 7;
+    let end = page[start..].to_ascii_lowercase().find("</title>")?;
+    Some(page[start..start + end].trim().to_owned()).filter(|s| !s.is_empty())
+}
+pub(crate) fn tab_title(t: &snss::Tab) -> String {
+    if !t.title.is_empty() {
+        t.title.clone()
+    } else if t.url.ends_with("newtab/") {
+        "New Tab".into()
+    } else {
+        decode_file_title(&t.url)
+            .or_else(|| data_html_title(&t.url))
+            .unwrap_or_else(|| t.url.clone())
+    }
+}
+fn valid_url(s: &str) -> bool {
+    let Some((scheme, _)) = s.split_once(':') else {
+        return false;
+    };
+    !s.contains('\0')
+        && scheme
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphabetic)
+        && scheme
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"+.-".contains(&b))
+}
+pub(crate) fn capture_browser_tabs(wins: &mut [Window]) {
+    let mut groups = HashMap::<Profile, Vec<usize>>::new();
+    for (i, w) in wins.iter_mut().enumerate() {
+        if let Some(p) = profile(w, true) {
+            attach_profile(w, &p);
+            groups.entry(p).or_default().push(i);
+        }
+    }
+    for (p, group) in groups {
+        let mut journals = HashMap::<String, Vec<_>>::new();
+        for (name, row) in snss::session_windows(&p.root, p.name.as_deref()) {
+            if row.tabs.iter().all(|t| valid_url(&t.url)) {
+                journals
+                    .entry(browser_title(&tab_title(&row.tabs[row.active])))
+                    .or_default()
+                    .push((name, row));
+            }
+        }
+        let mut counts = HashMap::new();
+        for &i in &group {
+            *counts.entry(browser_title(&wins[i].title)).or_insert(0) += 1;
+        }
+        for i in group {
+            let w = &mut wins[i];
+            let title = browser_title(&w.title);
+            if !title.is_empty()
+                && let Some(rows) = journals.get(&title)
+                && rows.len() == counts[&title]
+                && rows.iter().all(|r| r == &rows[0])
+            {
+                let (name, row) = &rows[0];
+                w.extra.insert("browser_profile".into(), json!(name));
+                w.extra.insert(
+                    "tabs".into(),
+                    json!(row.tabs.iter().map(|t| &t.url).collect::<Vec<_>>()),
+                );
+                w.extra.insert(
+                    "tab_titles".into(),
+                    json!(row.tabs.iter().map(tab_title).collect::<Vec<_>>()),
+                );
+                w.extra.insert("active".into(), json!(row.active));
+            }
+        }
+    }
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Mode {
+    Idle,
+    Startup,
+    Legacy,
+    Window,
+}
+fn tabs(w: &Window) -> Option<Vec<&str>> {
+    w.extra
+        .get("tabs")?
+        .as_array()?
+        .iter()
+        .map(|v| v.as_str().filter(|s| valid_url(s)))
+        .collect::<Option<Vec<_>>>()
+        .filter(|w| !w.is_empty())
+}
+pub(crate) fn launch_args(w: &Window, p: &Profile, mode: Mode) -> Option<Vec<String>> {
+    let argv = normalize_argv(w.cmd.clone()?);
+    let mut args = vec![argv.first()?.clone()];
+    let replace = [
+        "--user-data-dir",
+        "--profile-directory",
+        "--class",
+        "--app",
+        "--app-id",
+    ];
+    let drop = [
+        "--new-window",
+        "--no-startup-window",
+        "--incognito",
+        "--guest",
+        "--start-maximized",
+        "--start-fullscreen",
+        "--kiosk",
+        "--same-tab",
+    ];
+    let mut it = argv.iter().skip(1).peekable();
+    while let Some(arg) = it.next() {
+        if arg == "--" {
+            break;
+        }
+        let key = arg.split('=').next()?;
+        if replace.contains(&key) {
+            if key == arg && it.peek().is_some_and(|v| !v.starts_with("--")) {
+                it.next();
+            }
+            continue;
+        }
+        if key.starts_with("--")
+            && !drop.contains(&key)
+            && (mode == Mode::Legacy || key != "--restore-last-session")
+        {
+            args.push(arg.clone());
+        }
+    }
+    args.push(format!("--class={}", w.class));
+    args.push(format!("--user-data-dir={}", p.root.to_str()?));
+    if let Some(n) = &p.name {
+        args.push(format!("--profile-directory={n}"));
+    }
+    if mode == Mode::Idle {
+        args.push("--no-startup-window".into());
+    }
+    if mode == Mode::Window {
+        args.push("--new-window".into());
+        if w.extra.contains_key("tabs") {
+            args.extend(tabs(w)?.into_iter().map(str::to_owned));
+        }
+    }
+    Some(args)
+}
+fn browser_launch(w: &Window, p: &Profile, mode: Mode) -> Result<u32> {
+    let args = launch_args(w, p, mode).context("invalid browser launch arguments")?;
+    let mut cmd = Command::new(&args[0]);
+    cmd.args(&args[1..])
+        .env("CHROME_DESKTOP", format!("{}.desktop", w.class));
+    spawn(cmd)
+}
+fn lock_pid(p: &Profile) -> Option<u32> {
+    let host = fs::read_to_string("/proc/sys/kernel/hostname").ok()?;
+    let link = fs::read_link(p.root.join("SingletonLock")).ok()?;
+    let (owner, pid) = link.to_str()?.rsplit_once('-')?;
+    if owner != host.trim() {
+        return None;
+    }
+    let pid = pid.parse().ok().filter(|p| *p > 0)?;
+    let w = Window {
+        pid,
+        cmd: Some(argv(pid)),
+        ..Default::default()
+    };
+    (profile(&w, true)?.root == p.root).then_some(pid)
+}
+
+/// Only clients created after the baseline by positively known launch processes are eligible.
+pub(crate) struct Launches {
+    baseline: HashSet<String>,
+    processes: HashMap<u32, String>,
+    picked: HashSet<String>,
+    pub(crate) parked: HashSet<String>,
+}
+impl Launches {
+    pub(crate) fn new(before: &[Window]) -> Self {
+        Self {
+            baseline: before.iter().map(|w| w.address.clone()).collect(),
+            processes: HashMap::new(),
+            picked: HashSet::new(),
+            parked: HashSet::new(),
+        }
+    }
+    pub(crate) fn track(&mut self, pid: u32) {
+        let key = proc_key(pid);
+        if !key.ends_with(":?") {
+            self.processes.insert(pid, key);
+        }
+    }
+    pub(crate) fn pick(&mut self, addr: &str) {
+        self.picked.insert(addr.into());
+    }
+    pub(crate) fn owns(&self, c: &Window) -> bool {
+        !self.baseline.contains(&c.address)
+            && !self.picked.contains(&c.address)
+            && self
+                .processes
+                .get(&c.pid)
+                .is_some_and(|key| *key == proc_key(c.pid))
+    }
+}
+fn candidates(h: &Hyprland, p: &Profile, owned: &mut Launches) -> Result<Vec<Window>> {
+    if let Some(pid) = lock_pid(p) {
+        owned.track(pid);
+    }
+    Ok(h.windows()?
+        .into_iter()
+        .filter(|c| owned.owns(c) && !owned.parked.contains(&c.address))
+        .filter_map(|mut w| {
+            w.cmd = Some(argv(w.pid));
+            (profile(&w, true)?.root == p.root).then_some(w)
+        })
+        .collect())
+}
+fn wait_startup(h: &Hyprland, p: &Profile, owned: &mut Launches) -> Result<Vec<Window>> {
+    let start = Instant::now();
+    let mut changed = start;
+    let mut previous = vec![];
+    loop {
+        let now = candidates(h, p, owned)?;
+        let mut state: Vec<_> = now.iter().map(|w| (&w.address, &w.title)).collect();
+        state.sort_unstable();
+        let state: Vec<_> = state
+            .into_iter()
+            .map(|(a, t)| (a.clone(), t.clone()))
+            .collect();
+        if state != previous {
+            previous = state;
+            changed = Instant::now();
+        }
+        if start.elapsed() >= Duration::from_secs(11)
+            || (start.elapsed() >= Duration::from_secs(4)
+                && changed.elapsed() >= Duration::from_secs(2))
+        {
+            return Ok(now);
+        }
+        thread::sleep(Duration::from_millis(150));
+    }
+}
+fn unique(mut it: impl Iterator<Item = Window>) -> Option<Window> {
+    let w = it.next()?;
+    it.next().is_none().then_some(w)
+}
+fn find_explicit(
+    h: &Hyprland,
+    w: &Window,
+    p: &Profile,
+    owned: &mut Launches,
+    older: &HashSet<String>,
+) -> Result<Option<Window>> {
+    let urls = tabs(w);
+    let first = w
+        .extra
+        .get("tab_titles")
+        .and_then(|v| v.get(0))
+        .and_then(Value::as_str)
+        .map(browser_title)
+        .unwrap_or_default();
+    let wanted = browser_title(&w.title);
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(10) {
+        let mut candidates: Vec<_> = candidates(h, p, owned)?
+            .into_iter()
+            .filter(|c| !older.contains(&c.address) && class_key(&w.class) == class_key(&c.class))
+            .collect();
+        // The explicit command supplies exact URLs; accept one new PID/profile window once its first tab title resolves.
+        if candidates.len() == 1 {
+            let title = browser_title(&candidates[0].title);
+            if (urls.is_some() && distinguishable(&first) && first == title)
+                || (urls.is_none() && distinguishable(&wanted) && wanted == title)
+            {
+                return Ok(candidates.pop());
+            }
+        }
+        if let Some(want) = &urls
+            && !candidates.is_empty()
+        {
+            capture_browser_tabs(&mut candidates);
+            if let Some(w) = unique(
+                candidates
+                    .into_iter()
+                    .filter(|c| tabs(c).as_ref() == Some(want) && profile_matches(w, c)),
+            ) {
+                return Ok(Some(w));
+            }
+        }
+        thread::sleep(Duration::from_millis(150));
+    }
+    Ok(None)
+}
+fn profile_matches(a: &Window, b: &Window) -> bool {
+    meta(a, "browser_profile").is_none_or(|p| meta(b, "browser_profile") == Some(p))
+}
+fn select_tab(h: &Hyprland, w: &Window, c: &Window) -> Result<()> {
+    let Some(urls) = tabs(w) else { return Ok(()) };
+    let Some(i) = w
+        .extra
+        .get("active")
+        .and_then(Value::as_u64)
+        .and_then(|n| usize::try_from(n).ok())
+        .filter(|i| *i < urls.len())
+    else {
+        return Ok(());
+    };
+    if c.extra
+        .get("active")
+        .and_then(Value::as_u64)
+        .is_some_and(|x| x == i as u64)
+    {
+        return Ok(());
+    }
+    if i < 8 {
+        h.shortcut(&c.address, &(i + 1).to_string())?;
+    } else if i + 1 == urls.len() {
+        h.shortcut(&c.address, "9")?;
+    } else {
+        h.shortcut(&c.address, "8")?;
+        for _ in 7..i {
+            h.shortcut(&c.address, "Page_Down")?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn restore_browsers(
+    h: &Hyprland,
+    saved: &[Window],
+    need: &[usize],
+    stage: i32,
+    owned: &mut Launches,
+    log: &mut Vec<String>,
+) -> Result<BTreeMap<usize, Window>> {
+    let mut groups = BTreeMap::<PathBuf, Vec<_>>::new();
+    for &i in need {
+        if let Some(p) = profile(&saved[i], false) {
+            groups.entry(p.root.clone()).or_default().push((i, p));
+        }
+    }
+    let mut got = BTreeMap::new();
+    if groups.is_empty() {
+        return Ok(got);
+    }
+    h.scope(stage, None, false)?;
+    for group in groups.into_values() {
+        let p = &group[0].1.clone();
+        let w = &saved[group[0].0];
+        ensure!(
+            h.query::<Workspace>("activeworkspace")?.id == stage,
+            "browser staging workspace lost focus"
+        );
+        if let Some(pid) = lock_pid(p) {
+            owned.track(pid);
+        } else {
+            let exact = group.iter().any(|(i, _)| tabs(&saved[*i]).is_some());
+            let prefs = freeze_thaw_core::store::load::<Value>(
+                &p.root
+                    .join(p.name.as_deref().unwrap_or("Default"))
+                    .join("Preferences"),
+            );
+            let startup = prefs
+                .as_ref()
+                .and_then(|v| v["session"]["restore_on_startup"].as_i64());
+            let mode = if !exact {
+                Mode::Legacy
+            } else if matches!(startup, Some(1 | 6)) {
+                Mode::Startup
+            } else {
+                Mode::Idle
+            };
+            let pid = match browser_launch(w, p, mode) {
+                Ok(pid) => pid,
+                Err(e) => {
+                    log.push(format!("browser startup failed: {e:#}"));
+                    continue;
+                }
+            };
+            owned.track(pid);
+            if mode == Mode::Idle {
+                let start = Instant::now();
+                while start.elapsed() < Duration::from_secs(5) {
+                    if let Some(pid) = lock_pid(p) {
+                        owned.track(pid);
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(100));
+                }
+            } else {
+                let mut windows = wait_startup(h, p, owned)?;
+                capture_browser_tabs(&mut windows);
+                for &(i, _) in &group {
+                    let want = &saved[i];
+                    let title = browser_title(&want.title);
+                    let subset = windows
+                        .iter()
+                        .filter(|c| {
+                            owned.owns(c)
+                                && class_key(&c.class) == class_key(&want.class)
+                                && browser_title(&c.title) == title
+                        })
+                        .filter(|c| match tabs(want) {
+                            Some(wanted) => tabs(c) == Some(wanted) && profile_matches(want, c),
+                            None => distinguishable(&title),
+                        })
+                        .cloned();
+                    if let Some(c) = unique(subset) {
+                        select_tab(h, want, &c)?;
+                        owned.pick(&c.address);
+                        log.push(format!("reused browser startup window {}", c.address));
+                        got.insert(i, c);
+                    }
+                }
+            }
+        }
+        for (i, p) in group {
+            if got.contains_key(&i) {
+                continue;
+            }
+            let w = &saved[i];
+            let older = h.windows()?.into_iter().map(|w| w.address).collect();
+            ensure!(
+                h.query::<Workspace>("activeworkspace")?.id == stage,
+                "browser staging workspace lost focus"
+            );
+            match browser_launch(w, &p, Mode::Window) {
+                Ok(pid) => owned.track(pid),
+                Err(e) => {
+                    log.push(format!("browser explicit launch failed: {e:#}"));
+                    continue;
+                }
+            }
+            if let Some(c) = find_explicit(h, w, &p, owned, &older)? {
+                select_tab(h, w, &c)?;
+                owned.pick(&c.address);
+                log.push(format!("opened explicit browser window {}", c.address));
+                got.insert(i, c);
+            }
+        }
+        // Keep the stage active through a quiet interval so late windows do not enter the target.
+        wait_startup(h, p, owned)?;
+    }
+    Ok(got)
+}
