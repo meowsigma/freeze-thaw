@@ -59,6 +59,44 @@ fn shutdown_drop_does_not_overwrite_recent_autosave() {
     assert!(!s.autosave(reduced, now).unwrap());
     assert_eq!(s.list("autosaves"), [a]);
 }
+fn counted(n: usize) -> Snapshot {
+    let mut d = example();
+    d.windows.resize(n, d.windows[0].clone());
+    d
+}
+#[test]
+fn selected_autosave_is_content_pinned() {
+    let temp = Temp::new();
+    let s = &temp.0;
+    let now = Local::now();
+    let a = s.snapshot("autosaves", &counted(10), now, None).unwrap();
+    let bytes = fs::read(&a).unwrap();
+    s.select(&a).unwrap();
+    assert!(
+        s.autosave(counted(11), now + chrono::Duration::minutes(2))
+            .unwrap()
+    );
+    assert_eq!(s.source().unwrap(), a);
+    assert_eq!(fs::read(a).unwrap(), bytes);
+}
+#[test]
+fn recent_high_water_survives_gradual_drop_and_provisional_saves_coalesce() {
+    let temp = Temp::new();
+    let s = &temp.0;
+    let now = Local::now();
+    let a = s.snapshot("autosaves", &counted(10), now, None).unwrap();
+    let bytes = fs::read(&a).unwrap();
+    let sample = |minute, n| {
+        s.autosave(counted(n), now + chrono::Duration::minutes(minute))
+            .unwrap()
+    };
+    assert!(sample(2, 7));
+    assert!(sample(4, 6)); // Exactly 60 percent remains eligible.
+    assert!(!sample(6, 5));
+    assert!(!sample(8, 3));
+    assert_eq!(s.list("autosaves").len(), 2);
+    assert_eq!(fs::read(a).unwrap(), bytes);
+}
 #[test]
 fn status_reuses_inode_and_includes_undo_and_thaw_history() {
     let temp = Temp::new();

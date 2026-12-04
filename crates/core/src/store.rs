@@ -186,30 +186,44 @@ impl Store {
     }
     pub fn autosave(&self, mut d: Snapshot, now: DateTime<Local>) -> Result<bool> {
         let paths = self.list("autosaves");
-        let mut replace = None;
         let current = self.text("current");
         let selected = (!current.is_empty()).then(|| PathBuf::from(current));
-        if let Some(last) = paths.last() {
-            let age = now - stamp(last)?;
+        let mut replace = None;
+        // Check all recent generations, not just the most recent sample. A lower
+        // sample may coalesce with other lower samples, never with the high-water mark.
+        let mut recent = paths
+            .iter()
+            .rev()
+            .filter_map(|p| {
+                let modified: DateTime<Local> = fs::metadata(p).ok()?.modified().ok()?.into();
+                (now - modified < Duration::minutes(15)).then_some(p)
+            })
+            .peekable();
+        let m = d.windows.len();
+        let prior_high = if let Some(last) = paths.last() {
+            let recent_last = recent.next_if_eq(&last).is_some();
+            let prior_high = recent
+                .filter_map(|p| load::<Snapshot>(p).map(|s| s.windows.len()))
+                .max()
+                .unwrap_or_default();
             if let Some(prev) = load::<Snapshot>(last) {
                 let n = prev.windows.len();
-                let m = d.windows.len();
-                if m.saturating_mul(5) < n.saturating_mul(3)
-                    && n.saturating_sub(m) >= 2
-                    && fs::metadata(last)?
-                        .modified()?
-                        .elapsed()
-                        .is_ok_and(|v| v.as_secs() < 900)
+                if now - stamp(last)? < Duration::minutes(10)
+                    && selected.as_ref() != Some(last)
+                    && (!recent_last || m >= n || prior_high >= n)
                 {
-                    return Ok(false);
-                }
-                if age < Duration::minutes(10) {
                     d.name = prev.name;
+                    replace = Some(last.as_path());
                 }
+                prior_high.max(if recent_last { n } else { 0 })
+            } else {
+                prior_high
             }
-            if age < Duration::minutes(10) {
-                replace = Some(last.as_path());
-            }
+        } else {
+            0
+        };
+        if m.saturating_mul(5) < prior_high.saturating_mul(3) && prior_high.saturating_sub(m) >= 2 {
+            return Ok(false);
         }
         self.snapshot("autosaves", &d, now, replace)?;
         self.prune_autos(now, selected.as_deref())?;
