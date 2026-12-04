@@ -1,4 +1,4 @@
-use chrono::{Duration, Local};
+use chrono::{Duration, Local, TimeZone};
 use freeze_thaw_core::{matching::*, model::*, planner::*, status::*, store::*};
 use serde_json::json;
 fn win(class: &str, title: &str, addr: &str, at: [i32; 2], size: [i32; 2]) -> Window {
@@ -49,7 +49,10 @@ fn builds_right_then_down() {
 }
 #[test]
 fn thinning_keeps_young_hourly_daily_and_expired_selection() {
-    let now = Local::now();
+    let now = Local
+        .with_ymd_and_hms(2026, 2, 15, 12, 0, 0)
+        .single()
+        .unwrap();
     let ages = [2, 22, 62, 67, 122, 1500, 1501, 11000, 12000];
     let times: Vec<_> = ages
         .into_iter()

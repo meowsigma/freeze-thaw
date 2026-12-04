@@ -154,7 +154,6 @@ impl Store {
         for p in unnamed.iter().take(unnamed.len().saturating_sub(15)) {
             remove(p)?;
         }
-        self.set("armed", "")?;
         self.clear("pending-thaw")
     }
     pub fn autosave(&self, mut d: Snapshot, now: DateTime<Local>) -> Result<bool> {
