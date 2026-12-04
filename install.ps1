@@ -1,8 +1,8 @@
 param(
-    [string]$Version = $(if ($env:FREEZE_THAW_VERSION) { $env:FREEZE_THAW_VERSION } else { 'latest' }),
-    [string]$AssetDir = $env:FREEZE_THAW_ASSET_DIR,
-    [switch]$Autosave,
-    [switch]$Uninstall
+    [Alias('Version')][string]$FreezeThawVersion = $(if ($env:FREEZE_THAW_VERSION) { $env:FREEZE_THAW_VERSION } else { 'latest' }),
+    [Alias('AssetDir')][string]$FreezeThawAssetDir = $env:FREEZE_THAW_ASSET_DIR,
+    [Alias('Autosave')][switch]$FreezeThawAutosave,
+    [Alias('Uninstall')][switch]$FreezeThawUninstall
 )
 
 & {
@@ -16,7 +16,7 @@ param(
     $task = 'Freeze-Thaw Autosave'
     $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
     $entries = @($userPath -split ';' | Where-Object { $_ })
-    if ($Uninstall) {
+    if ($FreezeThawUninstall) {
         if (Test-Path -LiteralPath $taskMarker) {
             if (Get-ScheduledTask -TaskName $task -TaskPath '\' -ErrorAction SilentlyContinue) {
                 Unregister-ScheduledTask -TaskName $task -TaskPath '\' -Confirm:$false
@@ -35,23 +35,23 @@ param(
         Write-Host 'Uninstalled managed files; snapshots were kept.'
         return
     }
-    if ($Version -cnotmatch '^(latest|v[0-9A-Za-z._-]+)$') { throw 'Use a release tag starting with v, or latest' }
+    if ($FreezeThawVersion -cnotmatch '^(latest|v[0-9A-Za-z._-]+)$') { throw 'Use a release tag starting with v, or latest' }
     $arch = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
     if ($arch -notin @('AMD64', 'ARM64')) { throw 'The release requires x64 Windows or Windows 11 on ARM with x64 emulation' }
     if ((Test-Path -LiteralPath $exe) -and !(Test-Path -LiteralPath $marker)) { throw "Refusing to overwrite unmanaged executable: $exe" }
-    if ($Autosave -and !(Test-Path -LiteralPath $taskMarker) -and (Get-ScheduledTask -TaskName $task -TaskPath '\' -ErrorAction SilentlyContinue)) {
+    if ($FreezeThawAutosave -and !(Test-Path -LiteralPath $taskMarker) -and (Get-ScheduledTask -TaskName $task -TaskPath '\' -ErrorAction SilentlyContinue)) {
         throw "Refusing to overwrite unmanaged scheduled task: $task"
     }
     $asset = 'freeze-thaw-x86_64-pc-windows-msvc.exe'
     $releases = 'https://github.com/meowsigma/freeze-thaw/releases'
-    $base = if ($Version -ceq 'latest') { "$releases/latest/download" } else { "$releases/download/$Version" }
+    $base = if ($FreezeThawVersion -ceq 'latest') { "$releases/latest/download" } else { "$releases/download/$FreezeThawVersion" }
     New-Item -ItemType Directory -Force -Path $dir | Out-Null
     $tmp = Join-Path $dir ('.download-' + [Guid]::NewGuid())
     New-Item -ItemType Directory -Path $tmp | Out-Null
     try {
         foreach ($file in @($asset, "$asset.sha256")) {
             $dest = Join-Path $tmp $file
-            if ($AssetDir) { Copy-Item -LiteralPath (Join-Path $AssetDir $file) -Destination $dest }
+            if ($FreezeThawAssetDir) { Copy-Item -LiteralPath (Join-Path $FreezeThawAssetDir $file) -Destination $dest }
             else { Invoke-WebRequest -UseBasicParsing -Uri "$base/$file" -OutFile $dest }
         }
         $staged = Join-Path $tmp $asset
@@ -60,7 +60,7 @@ param(
         if ($expected -notmatch '^[0-9a-f]{64}$' -or $expected -ne $actual) { throw 'SHA-256 mismatch; not installing' }
         if (Test-Path -LiteralPath $exe) { [IO.File]::Replace($staged, $exe, [NullString]::Value) }
         else { [IO.File]::Move($staged, $exe) }
-        Set-Content -LiteralPath $marker -Value $Version
+        Set-Content -LiteralPath $marker -Value $FreezeThawVersion
     } finally {
         Remove-Item -LiteralPath $tmp -Recurse -Force
     }
@@ -69,7 +69,7 @@ param(
         Set-Content -LiteralPath $pathMarker -Value $dir
     }
     if (($env:Path -split ';') -notcontains $dir) { $env:Path += ";$dir" }
-    if ($Autosave) {
+    if ($FreezeThawAutosave) {
         $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
         $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
         $trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(2) -RepetitionInterval (New-TimeSpan -Minutes 2)
