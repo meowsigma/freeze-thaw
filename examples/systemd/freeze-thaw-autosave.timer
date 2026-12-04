@@ -1,0 +1,10 @@
+[Unit]
+Description=Autosave Freeze & Thaw snapshots every two minutes
+
+[Timer]
+OnActiveSec=2min
+OnUnitActiveSec=2min
+Unit=freeze-thaw-autosave.service
+
+[Install]
+WantedBy=timers.target
