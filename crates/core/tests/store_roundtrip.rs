@@ -85,3 +85,16 @@ fn status_reuses_inode_and_includes_undo_and_thaw_history() {
         std::os::unix::fs::MetadataExt::ino(&fs::metadata(s.path("status.json")).unwrap())
     );
 }
+#[cfg(unix)]
+#[test]
+fn snapshots_with_tab_urls_are_owner_only() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = Temp::new();
+    let s = &temp.0;
+    let mut d = example();
+    d.windows[0]
+        .extra
+        .insert("tabs".into(), json!(["file:///private-example"]));
+    let path = s.snapshot("freezes", &d, Local::now(), None).unwrap();
+    assert_eq!(fs::metadata(path).unwrap().permissions().mode() & 0o077, 0);
+}

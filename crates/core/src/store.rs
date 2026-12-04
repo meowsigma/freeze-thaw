@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use std::{
     collections::HashSet,
     fs,
-    io::ErrorKind,
+    io::{ErrorKind, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -285,7 +285,20 @@ fn write(p: &Path, bytes: &[u8]) -> Result<()> {
         std::process::id(),
         SEQ.fetch_add(1, Ordering::Relaxed)
     ));
-    let result = fs::write(&tmp, bytes).and_then(|()| fs::rename(&tmp, p));
+    let mut opts = fs::OpenOptions::new();
+    opts.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let result = {
+        let mut file = opts
+            .open(&tmp)
+            .with_context(|| format!("creating temporary file for {}", p.display()))?;
+        file.write_all(bytes)
+    }
+    .and_then(|()| fs::rename(&tmp, p));
     if result.is_err() {
         let _ = remove(&tmp);
     }

@@ -123,3 +123,59 @@ pub fn neighbor(e: &Window, candidates: &[(usize, &Window)]) -> Option<(usize, D
         .min_by_key(|(dist, _, _)| *dist)
         .map(|(_, i, d)| (i, d))
 }
+
+/// Choose an empty numbered workspace. Override is fail-closed, never an occupied workspace.
+pub fn stray_workspace(occupied: &[i32], restoring: &[i32], requested: Option<i32>) -> Option<i32> {
+    let available = |i: &i32| *i > 0 && !occupied.contains(i) && !restoring.contains(i);
+    match requested {
+        Some(i) => Some(i).filter(available),
+        None => (1..=i32::MAX).find(available),
+    }
+}
+#[derive(Debug, PartialEq, Eq)]
+pub enum Retry {
+    None,
+    Rebuild,
+    Adjust,
+}
+#[derive(Debug)]
+pub struct LayoutDiff {
+    pub different: Vec<usize>,
+    pub extra_tiled: usize,
+}
+impl LayoutDiff {
+    pub fn retry(&self, new_windows: bool, cold: bool, retried: bool) -> Retry {
+        if self.different.is_empty() || self.extra_tiled != 0 || !new_windows || retried {
+            Retry::None
+        } else if cold {
+            Retry::Rebuild
+        } else {
+            Retry::Adjust
+        }
+    }
+}
+pub fn verify_layout(ws: i32, wanted: &[(&str, &Window)], actual: &[Window]) -> LayoutDiff {
+    let differs = |(addr, w): &(&str, &Window)| {
+        !actual.iter().any(|c| {
+            c.address == *addr
+                && c.workspace == ws
+                && c.at == w.at
+                && c.size == w.size
+                && c.floating == w.floating
+        })
+    };
+    LayoutDiff {
+        different: wanted
+            .iter()
+            .enumerate()
+            .filter(|(_, w)| differs(w))
+            .map(|(i, _)| i)
+            .collect(),
+        extra_tiled: actual
+            .iter()
+            .filter(|c| {
+                c.workspace == ws && !c.floating && !wanted.iter().any(|(a, _)| *a == c.address)
+            })
+            .count(),
+    }
+}

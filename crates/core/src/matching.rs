@@ -1,11 +1,96 @@
 use crate::model::Window;
 use std::{cmp::Reverse, collections::HashSet};
 
-pub fn class_alias(s: &str) -> &str {
-    match s {
-        "chromium-browser" | "Chromium" => "chromium",
-        _ => s,
+pub const BROWSER_ROOTS: &[(&str, &str)] = &[
+    ("chromium", "chromium"),
+    ("google-chrome", "google-chrome"),
+    ("google-chrome-beta", "google-chrome-beta"),
+    ("google-chrome-unstable", "google-chrome-unstable"),
+    ("brave-browser", "BraveSoftware/Brave-Browser"),
+    ("brave-origin", "BraveSoftware/Brave-Origin"),
+    ("brave-browser-beta", "BraveSoftware/Brave-Browser-Beta"),
+    (
+        "brave-browser-nightly",
+        "BraveSoftware/Brave-Browser-Nightly",
+    ),
+    ("microsoft-edge", "microsoft-edge"),
+    ("vivaldi", "vivaldi"),
+    ("opera", "opera"),
+];
+pub fn class_key(s: &str) -> &str {
+    match s.to_ascii_lowercase().as_str() {
+        "chromium-browser" => "chromium",
+        "chrome" | "google-chrome-stable" => "google-chrome",
+        "brave" | "brave-browser-stable" => "brave-browser",
+        "brave-origin-bin" | "brave-origin-browser" => "brave-origin",
+        "microsoft-edge-stable" | "msedge" => "microsoft-edge",
+        "vivaldi-stable" => "vivaldi",
+        k => BROWSER_ROOTS
+            .iter()
+            .find(|(a, _)| *a == k)
+            .map_or(s, |(a, _)| *a),
     }
+}
+pub fn browser_family(w: &Window) -> Option<&'static str> {
+    let exe = w
+        .cmd
+        .as_ref()
+        .and_then(|a| a.first())
+        .map(String::as_str)
+        .unwrap_or("");
+    if exe.to_ascii_lowercase().contains("brave-origin") {
+        return Some("brave-origin");
+    }
+    [w.class.as_str(), exe.rsplit('/').next().unwrap_or("")]
+        .into_iter()
+        .find_map(|s| {
+            BROWSER_ROOTS
+                .iter()
+                .find(|(k, _)| *k == class_key(s))
+                .map(|(k, _)| *k)
+        })
+}
+pub fn browser_title(s: &str) -> String {
+    let s = s.trim();
+    let split = [" - ", " – ", " — "]
+        .into_iter()
+        .filter_map(|p| s.rsplit_once(p))
+        .max_by_key(|(l, _)| l.len());
+    if let Some((l, r)) = split {
+        let r = r
+            .trim_end_matches(')')
+            .split(" (")
+            .next()
+            .unwrap_or(r)
+            .to_ascii_lowercase();
+        if matches!(
+            r.as_str(),
+            "chromium"
+                | "chrome"
+                | "google chrome"
+                | "brave"
+                | "brave origin"
+                | "microsoft edge"
+                | "microsoftedge"
+                | "vivaldi"
+                | "opera"
+        ) {
+            return l.trim().to_lowercase();
+        }
+    }
+    s.to_lowercase()
+}
+pub fn distinguishable(t: &str) -> bool {
+    !matches!(t, "" | "foot" | "new tab" | "sigma@sigma-ball:~")
+}
+fn profiles_conflict(a: &Window, b: &Window) -> bool {
+    ["browser_root", "browser_profile"].iter().any(|k| {
+        a.extra
+            .get(*k)
+            .and_then(|v| v.as_str())
+            .zip(b.extra.get(*k).and_then(|v| v.as_str()))
+            .is_some_and(|(x, y)| x != y)
+    })
 }
 pub fn norm_title(t: &str) -> &str {
     let t = t.trim();
@@ -25,12 +110,21 @@ pub fn pair(saved: &[Window], live: &[Window]) -> Vec<Option<usize>> {
     let mut scores = vec![];
     for (i, a) in saved.iter().enumerate() {
         for (j, b) in live.iter().enumerate() {
-            if class_alias(&a.class) != class_alias(&b.class) {
+            if class_key(&a.class) != class_key(&b.class) {
                 continue;
             }
             let address = !a.address.is_empty() && a.address == b.address;
             let pid = a.pid != 0 && a.pid == b.pid;
-            let title = same_title(a, b);
+            let browser = browser_family(a).is_some() || a.extra.contains_key("browser_root");
+            if browser && profiles_conflict(a, b) {
+                continue;
+            }
+            let title = if browser {
+                let t = browser_title(&a.title);
+                distinguishable(&t) && t == browser_title(&b.title)
+            } else {
+                same_title(a, b)
+            };
             let workspace = a.workspace == b.workspace;
             let distance =
                 a.at.into_iter()

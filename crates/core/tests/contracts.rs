@@ -99,3 +99,56 @@ fn widget_contract_from_sanitized_real_freeze() {
         ["name", "ws"]
     );
 }
+#[test]
+fn browser_aliases_distinguish_profiles_even_with_shared_pids() {
+    let mut a = win(
+        "Google-Chrome-Stable",
+        "First - Google Chrome",
+        "0x1",
+        [1, 1],
+        [30, 30],
+    );
+    let b = win("chrome", "Other - Google Chrome", "0x2", [1, 1], [30, 30]);
+    let mut c = win("google-chrome", "First - Chromium", "0x3", [5, 5], [30, 30]);
+    let mut d = c.clone();
+    d.address = "0x4".into();
+    for w in [&mut a, &mut c] {
+        w.extra.insert("browser_root".into(), json!("/root/a"));
+    }
+    d.extra.insert("browser_root".into(), json!("/root/b"));
+    assert_eq!(pair(&[a], &[b, d, c]), [Some(2)]);
+    assert_eq!(class_key("brave-browser-stable"), class_key("brave"));
+    assert_ne!(class_key("brave-origin-bin"), class_key("brave"));
+}
+#[test]
+fn stray_workspace_prefers_lowest_empty_and_rejects_unsafe_overrides() {
+    let (o, r) = ([1, 3, 8, -98], [2, 4, 7]);
+    assert_eq!(stray_workspace(&o, &r, None), Some(5));
+    assert_eq!(stray_workspace(&o, &r, Some(6)), Some(6));
+    for id in [-1, 7, 8] {
+        assert_eq!(stray_workspace(&o, &r, Some(id)), None);
+    }
+}
+#[test]
+fn geometry_retry_is_bounded_and_respects_unrelated_tiles() {
+    let a = win("foot", "One", "0x1", [1, 1], [30, 30]);
+    let mut b = a.clone();
+    b.at = [2, 1];
+    let want = [("0x1", &a)];
+    let diff = verify_layout(7, &want, std::slice::from_ref(&b));
+    assert_eq!(diff.different, [0]);
+    assert_eq!(diff.retry(true, true, false), Retry::Rebuild);
+    assert_eq!(diff.retry(true, false, false), Retry::Adjust);
+    assert_eq!(diff.retry(true, true, true), Retry::None);
+    assert_eq!(diff.retry(false, true, false), Retry::None);
+    let other = win("foot", "Other", "0x2", [1, 1], [30, 30]);
+    let diff = verify_layout(7, &want, &[b.clone(), other]);
+    assert_eq!(diff.extra_tiled, 1);
+    assert_eq!(diff.retry(true, true, false), Retry::None);
+    b.workspace = 8;
+    assert_eq!(verify_layout(7, &want, &[b]).different, [0]);
+    assert_eq!(
+        verify_layout(7, &want, std::slice::from_ref(&a)).retry(true, true, false),
+        Retry::None
+    );
+}
