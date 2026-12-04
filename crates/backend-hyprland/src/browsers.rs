@@ -3,11 +3,12 @@ use crate::{
     apps::{argv, home, normalize_argv, proc, proc_key, spawn},
     snss,
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use freeze_thaw_core::{
     backend::Backend,
     matching::{BROWSER_ROOTS, browser_family, browser_title, class_key, distinguishable},
     model::{Window, Workspace},
+    store::load,
 };
 use serde_json::{Value, json};
 use std::{
@@ -21,8 +22,8 @@ use std::{
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(crate) struct Profile {
-    root: PathBuf,
-    name: Option<String>,
+    pub(crate) root: PathBuf,
+    pub(crate) name: Option<String>,
 }
 fn config() -> PathBuf {
     env::var_os("XDG_CONFIG_HOME")
@@ -113,6 +114,13 @@ fn attach_profile(w: &mut Window, p: &Profile) {
     w.extra.insert("browser_root".into(), json!(p.root));
     if let Some(name) = &p.name {
         w.extra.insert("browser_profile".into(), json!(name));
+    }
+}
+pub(crate) fn add_saved_identities(wins: &mut [Window]) {
+    for w in wins {
+        if let Some(p) = profile(w, false) {
+            attach_profile(w, &p);
+        }
     }
 }
 pub(crate) fn add_identities(wins: &mut [Window]) {
@@ -254,15 +262,16 @@ fn tabs(w: &Window) -> Option<Vec<&str>> {
 }
 pub(crate) fn launch_args(w: &Window, p: &Profile, mode: Mode) -> Option<Vec<String>> {
     let argv = normalize_argv(w.cmd.clone()?);
-    let mut args = vec![argv.first()?.clone()];
-    let replace = [
-        "--user-data-dir",
-        "--profile-directory",
-        "--class",
-        "--app",
-        "--app-id",
+    let mut args = vec![
+        argv.first()?.clone(),
+        format!("--class={}", w.class),
+        format!("--user-data-dir={}", p.root.to_str()?),
     ];
+    if let Some(n) = &p.name {
+        args.push(format!("--profile-directory={n}"));
+    }
     let drop = [
+        "--restore-last-session",
         "--new-window",
         "--no-startup-window",
         "--incognito",
@@ -275,44 +284,89 @@ pub(crate) fn launch_args(w: &Window, p: &Profile, mode: Mode) -> Option<Vec<Str
     let mut it = argv.iter().skip(1).peekable();
     while let Some(arg) = it.next() {
         if arg == "--" {
+            if mode == Mode::Legacy {
+                args.push(arg.clone());
+                args.extend(it.cloned());
+            }
             break;
         }
         let key = arg.split('=').next()?;
-        if replace.contains(&key) {
+        if ["--user-data-dir", "--profile-directory", "--class"].contains(&key)
+            || (mode != Mode::Legacy && ["--app", "--app-id"].contains(&key))
+        {
             if key == arg && it.peek().is_some_and(|v| !v.starts_with("--")) {
                 it.next();
             }
-            continue;
-        }
-        if key.starts_with("--")
-            && !drop.contains(&key)
-            && (mode == Mode::Legacy || key != "--restore-last-session")
-        {
+        } else if mode == Mode::Legacy || (key.starts_with("--") && !drop.contains(&key)) {
             args.push(arg.clone());
         }
-    }
-    args.push(format!("--class={}", w.class));
-    args.push(format!("--user-data-dir={}", p.root.to_str()?));
-    if let Some(n) = &p.name {
-        args.push(format!("--profile-directory={n}"));
     }
     if mode == Mode::Idle {
         args.push("--no-startup-window".into());
     }
     if mode == Mode::Window {
         args.push("--new-window".into());
-        if w.extra.contains_key("tabs") {
-            args.extend(tabs(w)?.into_iter().map(str::to_owned));
+        if let Some(value) = w.extra.get("tabs").filter(|v| !v.is_null()) {
+            for tab in value.as_array()? {
+                args.push(tab.as_str().filter(|s| valid_url(s))?.into());
+            }
         }
     }
     Some(args)
 }
-fn browser_launch(w: &Window, p: &Profile, mode: Mode) -> Result<u32> {
-    let args = launch_args(w, p, mode).context("invalid browser launch arguments")?;
+fn browser_launch(w: &Window, args: &[String]) -> Result<u32> {
     let mut cmd = Command::new(&args[0]);
     cmd.args(&args[1..])
         .env("CHROME_DESKTOP", format!("{}.desktop", w.class));
     spawn(cmd)
+}
+pub(crate) struct BrowserGroup {
+    pub(crate) profile: Profile,
+    pub(crate) members: Vec<usize>,
+    pub(crate) pid: Option<u32>,
+    pub(crate) bootstrap: Option<(Mode, Vec<String>)>,
+}
+impl BrowserGroup {
+    pub(crate) fn new(saved: &[Window], profile: Profile, members: Vec<usize>) -> Self {
+        let pid = lock_pid(&profile);
+        let bootstrap = if pid.is_some() {
+            None
+        } else {
+            let prefs = load::<Value>(
+                &profile
+                    .root
+                    .join(profile.name.as_deref().unwrap_or("Default"))
+                    .join("Preferences"),
+            );
+            let startup = prefs
+                .as_ref()
+                .and_then(|v| v["session"]["restore_on_startup"].as_i64());
+            let mode = if !members.iter().any(|i| tabs(&saved[*i]).is_some()) {
+                Mode::Legacy
+            } else if matches!(startup, Some(1 | 6)) {
+                Mode::Startup
+            } else {
+                Mode::Idle
+            };
+            launch_args(&saved[members[0]], &profile, mode).map(|a| (mode, a))
+        };
+        Self {
+            profile,
+            members,
+            pid,
+            bootstrap,
+        }
+    }
+}
+impl Mode {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Startup => "startup",
+            Self::Legacy => "legacy",
+            Self::Window => "window",
+        }
+    }
 }
 fn lock_pid(p: &Profile) -> Option<u32> {
     let host = fs::read_to_string("/proc/sys/kernel/hostname").ok()?;
@@ -421,7 +475,6 @@ fn find_explicit(
         .and_then(Value::as_str)
         .map(browser_title)
         .unwrap_or_default();
-    let wanted = browser_title(&w.title);
     let start = Instant::now();
     while start.elapsed() < Duration::from_secs(10) {
         let mut candidates: Vec<_> = candidates(h, p, owned)?
@@ -431,9 +484,7 @@ fn find_explicit(
         // The explicit command supplies exact URLs; accept one new PID/profile window once its first tab title resolves.
         if candidates.len() == 1 {
             let title = browser_title(&candidates[0].title);
-            if (urls.is_some() && distinguishable(&first) && first == title)
-                || (urls.is_none() && distinguishable(&wanted) && wanted == title)
-            {
+            if (urls.is_some() && distinguishable(&first) && first == title) || urls.is_none() {
                 return Ok(candidates.pop());
             }
         }
@@ -490,49 +541,28 @@ fn select_tab(h: &Hyprland, w: &Window, c: &Window) -> Result<()> {
 pub(crate) fn restore_browsers(
     h: &Hyprland,
     saved: &[Window],
-    need: &[usize],
+    groups: &[BrowserGroup],
+    launches: &BTreeMap<usize, crate::plan::Launch>,
     stage: i32,
     owned: &mut Launches,
     log: &mut Vec<String>,
 ) -> Result<BTreeMap<usize, Window>> {
-    let mut groups = BTreeMap::<PathBuf, Vec<_>>::new();
-    for &i in need {
-        if let Some(p) = profile(&saved[i], false) {
-            groups.entry(p.root.clone()).or_default().push((i, p));
-        }
-    }
     let mut got = BTreeMap::new();
     if groups.is_empty() {
         return Ok(got);
     }
     h.scope(stage, None, false)?;
-    for group in groups.into_values() {
-        let p = &group[0].1.clone();
-        let w = &saved[group[0].0];
+    for group in groups {
+        let p = &group.profile;
+        let w = &saved[group.members[0]];
         ensure!(
             h.query::<Workspace>("activeworkspace")?.id == stage,
             "browser staging workspace lost focus"
         );
-        if let Some(pid) = lock_pid(p) {
+        if let Some(pid) = group.pid {
             owned.track(pid);
-        } else {
-            let exact = group.iter().any(|(i, _)| tabs(&saved[*i]).is_some());
-            let prefs = freeze_thaw_core::store::load::<Value>(
-                &p.root
-                    .join(p.name.as_deref().unwrap_or("Default"))
-                    .join("Preferences"),
-            );
-            let startup = prefs
-                .as_ref()
-                .and_then(|v| v["session"]["restore_on_startup"].as_i64());
-            let mode = if !exact {
-                Mode::Legacy
-            } else if matches!(startup, Some(1 | 6)) {
-                Mode::Startup
-            } else {
-                Mode::Idle
-            };
-            let pid = match browser_launch(w, p, mode) {
+        } else if let Some((mode, args)) = &group.bootstrap {
+            let pid = match browser_launch(w, args) {
                 Ok(pid) => pid,
                 Err(e) => {
                     log.push(format!("browser startup failed: {e:#}"));
@@ -540,7 +570,7 @@ pub(crate) fn restore_browsers(
                 }
             };
             owned.track(pid);
-            if mode == Mode::Idle {
+            if *mode == Mode::Idle {
                 let start = Instant::now();
                 while start.elapsed() < Duration::from_secs(5) {
                     if let Some(pid) = lock_pid(p) {
@@ -552,7 +582,7 @@ pub(crate) fn restore_browsers(
             } else {
                 let mut windows = wait_startup(h, p, owned)?;
                 capture_browser_tabs(&mut windows);
-                for &(i, _) in &group {
+                for &i in &group.members {
                     let want = &saved[i];
                     let title = browser_title(&want.title);
                     let subset = windows
@@ -576,7 +606,7 @@ pub(crate) fn restore_browsers(
                 }
             }
         }
-        for (i, p) in group {
+        for &i in &group.members {
             if got.contains_key(&i) {
                 continue;
             }
@@ -586,14 +616,14 @@ pub(crate) fn restore_browsers(
                 h.query::<Workspace>("activeworkspace")?.id == stage,
                 "browser staging workspace lost focus"
             );
-            match browser_launch(w, &p, Mode::Window) {
+            match browser_launch(w, &launches[&i].argv) {
                 Ok(pid) => owned.track(pid),
                 Err(e) => {
                     log.push(format!("browser explicit launch failed: {e:#}"));
                     continue;
                 }
             }
-            if let Some(c) = find_explicit(h, w, &p, owned, &older)? {
+            if let Some(c) = find_explicit(h, w, p, owned, &older)? {
                 select_tab(h, w, &c)?;
                 owned.pick(&c.address);
                 log.push(format!("opened explicit browser window {}", c.address));

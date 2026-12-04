@@ -55,10 +55,52 @@ impl Store {
         files
     }
     pub fn source(&self) -> Option<PathBuf> {
-        self.safe(Path::new(self.text("current").trim()))
-            .ok()
-            .or_else(|| self.list("freezes").pop())
-            .or_else(|| self.list("autosaves").pop())
+        let current = self.text("current");
+        if !current.is_empty() && Path::new(&current).exists() {
+            return Some(current.into());
+        }
+        if let Some(p) = self.list("freezes").pop() {
+            return Some(p);
+        }
+        let mut autos = std::collections::BTreeMap::new();
+        for file in self.list("autosaves") {
+            if let Some(name) = file.file_name() {
+                autos.insert(name.to_owned(), file.clone());
+            }
+        }
+        if !self.path("freezes").is_dir() {
+            let mut seen = HashSet::new();
+            for p in self.legacy_paths() {
+                if let Some(v) = load::<Value>(&p)
+                    && let Some(saved) = v["saved"].as_str()
+                    && let Ok(dt) = NaiveDateTime::parse_from_str(saved, SAVED)
+                    && seen.insert(v["windows"].to_string())
+                {
+                    autos
+                        .entry(format!("{}.json", dt.format(STAMP)).into())
+                        .or_insert(p);
+                }
+            }
+        }
+        autos.pop_last().map(|(_, p)| p)
+    }
+    fn legacy_paths(&self) -> Vec<PathBuf> {
+        let mut paths: Vec<_> = self
+            .list("")
+            .into_iter()
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("history-"))
+            })
+            .collect();
+        paths.extend(
+            ["layout.prev.json", "layout.undo.json", "layout.json"]
+                .map(|n| self.path(n))
+                .into_iter()
+                .filter(|p| p.is_file()),
+        );
+        paths
     }
     pub fn safe(&self, path: &Path) -> Result<PathBuf> {
         let canonical = path
@@ -80,22 +122,7 @@ impl Store {
             return Ok(());
         }
         fs::create_dir_all(self.path("autosaves"))?;
-        let mut legacy: Vec<_> = fs::read_dir(&self.root)?
-            .filter_map(Result::ok)
-            .map(|e| e.path())
-            .filter(|p| {
-                p.file_name()
-                    .and_then(|s| s.to_str())
-                    .is_some_and(|s| s.starts_with("history-") && s.ends_with(".json"))
-            })
-            .collect();
-        legacy.sort();
-        legacy.extend(
-            ["layout.prev.json", "layout.undo.json", "layout.json"]
-                .map(|s| self.path(s))
-                .into_iter()
-                .filter(|p| p.is_file()),
-        );
+        let legacy = self.legacy_paths();
         let mut seen = HashSet::new();
         for path in legacy {
             fs::create_dir_all(self.path("legacy"))?;
@@ -115,7 +142,8 @@ impl Store {
             remove(&path)?;
         }
         fs::create_dir_all(self.path("freezes"))?;
-        Ok(())
+        let current = self.text("current");
+        self.prune_autos(Local::now(), Some(Path::new(&current)))
     }
     pub fn snapshot(
         &self,
@@ -159,9 +187,8 @@ impl Store {
     pub fn autosave(&self, mut d: Snapshot, now: DateTime<Local>) -> Result<bool> {
         let paths = self.list("autosaves");
         let mut replace = None;
-        let selected = self
-            .source()
-            .filter(|_| !self.text("current").trim().is_empty());
+        let current = self.text("current");
+        let selected = (!current.is_empty()).then(|| PathBuf::from(current));
         if let Some(last) = paths.last() {
             let age = now - stamp(last)?;
             if let Some(prev) = load::<Snapshot>(last) {
@@ -176,10 +203,12 @@ impl Store {
                 {
                     return Ok(false);
                 }
-                if age < Duration::minutes(10) && selected.as_ref() != Some(last) {
+                if age < Duration::minutes(10) {
                     d.name = prev.name;
-                    replace = Some(last.as_path());
                 }
+            }
+            if age < Duration::minutes(10) {
+                replace = Some(last.as_path());
             }
         }
         self.snapshot("autosaves", &d, now, replace)?;

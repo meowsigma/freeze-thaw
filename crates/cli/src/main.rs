@@ -39,6 +39,10 @@ enum Verb {
         #[arg(long, conflicts_with = "path")]
         file: Option<PathBuf>,
         path: Option<PathBuf>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long, requires = "dry_run")]
+        json: bool,
     },
     /// Pick the snapshot used for thaw (without moving anything).
     Use {
@@ -83,6 +87,17 @@ fn main() -> Result<()> {
         show(&store);
         return Ok(());
     }
+    #[cfg(target_os = "linux")]
+    if let Verb::Thaw {
+        dry_run: true,
+        json,
+        ws,
+        file,
+        path,
+    } = &verb
+    {
+        return platform::preview(&store, file.as_deref().or(path.as_deref()), ws, *json);
+    }
     let result = platform::run(verb, &store, cli.quiet);
     #[cfg(target_os = "linux")]
     if let Err(err) = &result {
@@ -121,20 +136,25 @@ mod platform {
     use super::*;
     use chrono::{DateTime, Local};
     use freeze_thaw_core::{
-        backend::Backend, model::sort_windows, status::write_status, store::save,
+        backend::Backend,
+        status::{write_status, write_status_for},
+        store::save,
     };
     use freeze_thaw_hyprland::Hyprland;
     use serde_json::{Value, json};
     use std::{
+        collections::BTreeSet,
         fs,
         path::Path,
         process::{Command, Stdio},
-        time::{SystemTime, UNIX_EPOCH},
+        thread,
+        time::{Duration, Instant, SystemTime, UNIX_EPOCH},
     };
-    fn boot() -> Result<String> {
-        Ok(fs::read_to_string("/proc/sys/kernel/random/boot_id")?
-            .trim()
-            .into())
+    fn armed() -> PathBuf {
+        env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/tmp"))
+            .join("window-layout.armed")
     }
     pub fn log_error(s: &Store, err: &anyhow::Error) {
         use std::io::Write;
@@ -177,21 +197,160 @@ mod platform {
             extra: Default::default(),
         })
     }
-    fn thaw(h: &Hyprland, s: &Store, path: Option<&Path>, ws: &[i32]) -> Result<String> {
+    pub fn preview(s: &Store, path: Option<&Path>, ws: &[i32], json_out: bool) -> Result<()> {
+        let selected = s.source();
+        let mut report = json!({"source":null,"windows":[],"missing_monitors":[],"warnings":["nothing frozen yet"]});
+        if let Some(path) = path.or(selected.as_deref())
+            && let Some(snapshot) = load::<Snapshot>(path)
+        {
+            report = Hyprland::connect()?
+                .build_thaw_plan(&snapshot, ws)?
+                .preview(path, &snapshot);
+        }
+        if json_out {
+            println!("{report}");
+            return Ok(());
+        }
+        let source = &report["source"];
+        if source.is_null() {
+            println!("THAW PLAN: no snapshot");
+        } else {
+            println!(
+                "THAW PLAN: {} (saved {}, age {}s)",
+                source["file"].as_str().unwrap_or("?"),
+                source["saved"].as_str().unwrap_or("?"),
+                source["age_seconds"]
+            );
+        }
+        let argv = |v: &Value| {
+            shlex::try_join(v.as_array().into_iter().flatten().filter_map(Value::as_str))
+                .unwrap_or_default()
+        };
+        for row in report["windows"].as_array().into_iter().flatten() {
+            print!(
+                "ws{} {} {} {} at {} size {}: ",
+                row["workspace"],
+                row["monitor"].as_str().unwrap_or("?"),
+                row["class"].as_str().unwrap_or(""),
+                row["title"],
+                row["at"],
+                row["size"]
+            );
+            match row["action"].as_str() {
+                Some("already_open") => {
+                    let c = &row["current"];
+                    println!(
+                        "already open on ws{} {} at {} size {}",
+                        c["workspace"],
+                        c["monitor"].as_str().unwrap_or("?"),
+                        c["at"],
+                        c["size"]
+                    );
+                }
+                Some("cannot_relaunch") => {
+                    println!("cannot relaunch: {}", row["reason"].as_str().unwrap_or(""))
+                }
+                _ => {
+                    let l = &row["launch"];
+                    if !l["startup_argv"].is_null() {
+                        println!(
+                            "will relaunch (shared {} startup): {}",
+                            l["startup_mode"].as_str().unwrap_or(""),
+                            argv(&l["startup_argv"])
+                        );
+                        println!(
+                            "  {}: {}",
+                            if l["fallback_if_no_match"] == true {
+                                "if not restored"
+                            } else {
+                                "then open window"
+                            },
+                            argv(&l["argv"])
+                        );
+                    } else {
+                        println!(
+                            "will relaunch{}: {}",
+                            if l["fallback_if_no_match"] == true {
+                                " if not opened by running app"
+                            } else {
+                                ""
+                            },
+                            argv(&l["argv"])
+                        );
+                    }
+                }
+            }
+            if let Some(browser) = row.get("browser") {
+                println!(
+                    "  browser profile {}, user-data-dir {}: {}",
+                    browser["profile"],
+                    browser["user_data_dir"],
+                    browser["warning"]
+                        .as_str()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| format!(
+                            "{} tabs, active index {} (zero-based): {}",
+                            browser["tab_count"],
+                            browser["active_index"],
+                            browser["tabs"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .filter_map(Value::as_str)
+                                .collect::<Vec<_>>()
+                                .join("; ")
+                        ))
+                );
+            }
+            if let Some(agent) = row.get("session") {
+                println!(
+                    "  {} session {}: {}",
+                    agent["agent"].as_str().unwrap_or(""),
+                    agent["id"].as_str().unwrap_or(""),
+                    if agent["found"] == true {
+                        "found"
+                    } else {
+                        "not found"
+                    }
+                );
+            }
+        }
+        println!("WARNINGS");
+        let warnings = report["warnings"].as_array().unwrap();
+        if warnings.is_empty() {
+            println!("  none");
+        }
+        for w in warnings {
+            println!("  {}", w.as_str().unwrap_or(""));
+        }
+        Ok(())
+    }
+    fn thaw(
+        h: &Hyprland,
+        s: &Store,
+        path: Option<&Path>,
+        ws: &[i32],
+        pinned: Option<&Snapshot>,
+    ) -> Result<String> {
         let selected = s.source();
         let Some(path) = path.or(selected.as_deref()) else {
+            s.initialize()?;
             return Ok("nothing frozen yet".into());
         };
-        let mut d = load::<Snapshot>(path)
-            .with_context(|| format!("invalid snapshot {}", path.display()))?;
-        sort_windows(&mut d.windows);
-        let out = h.restore(&d.windows, ws)?;
+        let file = pinned.is_none().then(|| load::<Snapshot>(path)).flatten();
+        let Some(d) = pinned.or(file.as_ref()) else {
+            s.initialize()?;
+            return Ok("nothing frozen yet".into());
+        };
+        let plan = h.build_thaw_plan(d, ws)?;
+        s.initialize()?;
+        let out = h.execute_thaw(plan)?;
         s.put(
             "last-thaw.json",
-            &json!({"at":epoch(),"items":out.items,"layout":out.layout}),
+            &json!({"at":epoch(),"items":out.items,"layout":out.layout,"strays":out.strays}),
         )?;
         s.set("restore.log", &out.diagnostics.join("\n"))?;
-        s.set("armed", &boot()?)?;
+        fs::File::create(armed())?;
         s.set("no-autosave-until", &(epoch() + 300.0).to_string())?;
         s.clear("pending-thaw")?;
         let scope = if ws.is_empty() {
@@ -200,6 +359,8 @@ mod platform {
             format!(
                 " on workspace {}",
                 ws.iter()
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .into_iter()
                     .map(ToString::to_string)
                     .collect::<Vec<_>>()
                     .join(", ")
@@ -212,23 +373,131 @@ mod platform {
         if out.failed > 0 {
             message += &format!(", {} couldn't be reopened", out.failed);
         }
-        if out.off > 0 {
-            message += &format!(", {} geometry mismatches (see restore.log)", out.off);
+        for stray in out.strays {
+            let count = stray["count"].as_u64().unwrap_or(0);
+            message += &format!(
+                ", moved {count} extra window{} to workspace {}",
+                if count == 1 { "" } else { "s" },
+                stray["workspace"]
+            );
+        }
+        let off: Vec<_> = out
+            .layout
+            .iter()
+            .filter(|(_, v)| v["state"] == "off")
+            .map(|(ws, _)| ws.to_string())
+            .collect();
+        if !off.is_empty() {
+            message += &format!(", layout off on workspace {}", off.join(", "));
         }
         Ok(message)
     }
-    fn offer(h: &Hyprland, s: &Store) -> Result<String> {
-        let st = status(h, s)?;
+    const MONITOR_CAP: Duration = Duration::from_secs(90);
+    const MONITOR_STABLE: Duration = Duration::from_secs(2);
+    const MONITOR_POLL: Duration = Duration::from_millis(500);
+    struct MonitorWait {
+        missing: Vec<String>,
+        timed_out: bool,
+    }
+    fn wait_for_monitors(
+        required: &BTreeSet<String>,
+        cap: Duration,
+        stable: Duration,
+        poll: Duration,
+        mut query: impl FnMut(Duration) -> Option<BTreeSet<String>>,
+    ) -> MonitorWait {
+        let start = Instant::now();
+        let deadline = start + cap;
+        let mut last = None;
+        let mut changed = start;
+        let mut observed = BTreeSet::new();
+        while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+            let current = query(poll.min(remaining));
+            let now = Instant::now();
+            if current != last {
+                changed = now;
+                last = current.clone();
+            }
+            if let Some(names) = current {
+                observed = names;
+                if !observed.is_empty()
+                    && required.is_subset(&observed)
+                    && now.duration_since(changed) >= stable
+                    && now <= deadline
+                {
+                    return MonitorWait {
+                        missing: vec![],
+                        timed_out: false,
+                    };
+                }
+            }
+            thread::sleep(poll.min(deadline.saturating_duration_since(now)));
+        }
+        MonitorWait {
+            missing: required.difference(&observed).cloned().collect(),
+            timed_out: true,
+        }
+    }
+    fn offer(s: &Store) -> Result<String> {
+        let src = s.source();
+        let snap = src.as_deref().and_then(load::<Snapshot>);
+        let Some((src, snap)) = src.as_deref().zip(snap.as_ref()) else {
+            status(&Hyprland::connect()?, s)?;
+            return Ok("nothing missing".into());
+        };
+        let required = snap
+            .windows
+            .iter()
+            .filter(|w| !w.monitor_name.is_empty())
+            .map(|w| w.monitor_name.clone())
+            .collect();
+        let wait = wait_for_monitors(
+            &required,
+            MONITOR_CAP,
+            MONITOR_STABLE,
+            MONITOR_POLL,
+            |timeout| {
+                Some(
+                    Hyprland::connect()
+                        .ok()?
+                        .monitors_with_timeout(timeout)
+                        .ok()?
+                        .into_iter()
+                        .map(|m| m.name)
+                        .collect(),
+                )
+            },
+        );
+        if wait.timed_out {
+            eprintln!(
+                "monitor wait timed out after 90s; missing monitors: {}",
+                if wait.missing.is_empty() {
+                    "none (monitor set did not stabilize)".into()
+                } else {
+                    wait.missing.join(", ")
+                }
+            );
+        }
+        let h = Hyprland::connect()?;
+        let (wins, mons) = h.status_inputs()?;
+        let st = write_status_for(s, &wins, &mons, epoch(), Some(src), Some(snap))?;
         let n = st["missing"].as_u64().unwrap_or_default();
         if n == 0 {
             return Ok("nothing missing".into());
         }
         s.set("pending-thaw", "")?;
-        status(h, s)?;
-        let when = st["source"]["when"]
-            .as_str()
-            .and_then(|s| s.get(11..16))
-            .unwrap_or("saved");
+        write_status_for(s, &wins, &mons, epoch(), Some(src), Some(snap))?;
+        let when = snap.saved.get(11..16).unwrap_or("");
+        let note = if wait.missing.is_empty() {
+            String::new()
+        } else {
+            format!("\nMissing monitors: {}.", wait.missing.join(", "))
+        };
+        let message = if n == 1 {
+            format!("1 window from your {when} freeze isn't open. Click to thaw.{note}")
+        } else {
+            format!("{n} windows from your {when} freeze aren't open. Click to thaw.{note}")
+        };
         let stdout = Command::new("notify-send")
             .args([
                 "-a",
@@ -238,20 +507,27 @@ mod platform {
                 "-A",
                 "default=Thaw now",
                 "❄ Thaw your windows?",
-                &format!("{n} window(s) from your {when} freeze aren't open. Click to thaw."),
+                &message,
             ])
             .output()
             .context("offering thaw via notify-send")?
             .stdout;
         if String::from_utf8_lossy(&stdout).trim() == "default" {
-            thaw(h, s, None, &[])
+            thaw(&h, s, Some(src), &[], Some(snap))
         } else {
             Ok("offered a thaw".into())
         }
     }
     pub fn run(verb: Verb, s: &Store, quiet: bool) -> Result<()> {
+        if !matches!(verb, Verb::Thaw { .. }) {
+            s.initialize()?;
+        }
+        if matches!(verb, Verb::Login) {
+            println!("{}", offer(s)?);
+            status(&Hyprland::connect()?, s)?;
+            return Ok(());
+        }
         let h = Hyprland::connect()?;
-        s.initialize()?;
         let now = Local::now();
         let (message, tell) = match verb {
             Verb::Freeze { name, ws } => {
@@ -260,14 +536,15 @@ mod platform {
                     "nothing to freeze (no windows)".into()
                 } else {
                     s.freeze(&d, now)?;
-                    s.set("armed", &boot()?)?;
+                    fs::File::create(armed())?;
                     format!("❄ froze {} windows", d.windows.len())
                 };
                 (m, true)
             }
-            Verb::Thaw { ws, file, path } => {
-                (thaw(&h, s, file.as_deref().or(path.as_deref()), &ws)?, true)
-            }
+            Verb::Thaw { ws, file, path, .. } => (
+                thaw(&h, s, file.as_deref().or(path.as_deref()), &ws, None)?,
+                true,
+            ),
             Verb::Undo => (s.undo()?, true),
             Verb::Use { file } => {
                 s.select(&file)?;
@@ -319,7 +596,7 @@ mod platform {
                     .unwrap_or_default();
                 let m = if epoch() < hold {
                     "holding autosave right after a thaw".into()
-                } else if uptime < 1200.0 && s.text("armed") != boot()? {
+                } else if uptime < 1200.0 && !armed().is_file() {
                     "not yet: freeze/thaw first, or 20 min after boot".into()
                 } else {
                     let d = snapshot(&h, s, None, &[], now)?;
@@ -334,7 +611,7 @@ mod platform {
                 };
                 (m, false)
             }
-            Verb::Login => (offer(&h, s)?, false),
+            Verb::Login => unreachable!(),
             Verb::Seen => {
                 s.clear("pending-thaw")?;
                 (String::new(), false)
@@ -353,6 +630,52 @@ mod platform {
             }
         }
         Ok(())
+    }
+    #[cfg(test)]
+    mod monitor_tests {
+        use super::*;
+        fn set(items: &[&str]) -> BTreeSet<String> {
+            items.iter().map(|s| s.to_string()).collect()
+        }
+        #[test]
+        fn wait_uses_last_successful_observation_at_cap() {
+            let mut first = true;
+            let result = wait_for_monitors(
+                &set(&["a", "z"]),
+                Duration::from_millis(22),
+                Duration::from_millis(6),
+                Duration::from_millis(3),
+                |_| {
+                    if std::mem::take(&mut first) {
+                        Some(set(&["a"]))
+                    } else {
+                        None
+                    }
+                },
+            );
+            assert!(result.timed_out);
+            assert_eq!(result.missing, ["z"]);
+        }
+        #[test]
+        fn wait_resets_stability_when_any_output_changes() {
+            let mut polls = 0;
+            let result = wait_for_monitors(
+                &set(&["a"]),
+                Duration::from_millis(300),
+                Duration::from_millis(20),
+                Duration::from_millis(5),
+                |_| {
+                    polls += 1;
+                    Some(if polls <= 2 {
+                        set(&["a"])
+                    } else {
+                        set(&["a", "b"])
+                    })
+                },
+            );
+            assert!(!result.timed_out);
+            assert!(polls >= 4);
+        }
     }
 }
 
@@ -373,7 +696,24 @@ mod tests {
         .unwrap();
         assert!(cli.quiet);
         assert!(
-            matches!(cli.command,Some(Verb::Thaw{ws,file:Some(file),path:None}) if ws==[2,7]&&file==std::path::Path::new("fixture.json"))
+            matches!(cli.command,Some(Verb::Thaw{ws,file:Some(file),path:None,..}) if ws==[2,7]&&file==std::path::Path::new("fixture.json"))
+        );
+    }
+    #[test]
+    fn json_requires_dry_run_but_works_with_scope_and_file() {
+        assert!(Cli::try_parse_from(["window-layout", "thaw", "--json"]).is_err());
+        assert!(
+            Cli::try_parse_from([
+                "window-layout",
+                "thaw",
+                "--dry-run",
+                "--json",
+                "--ws",
+                "2",
+                "--file",
+                "f.json"
+            ])
+            .is_ok()
         );
     }
     #[test]

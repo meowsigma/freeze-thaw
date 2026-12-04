@@ -9,3 +9,5 @@ serde.workspace = true
 serde_json.workspace = true
 shlex.workspace = true
 freeze-thaw-core.workspace = true
+chrono.workspace = true
+regex-lite = "0.1"

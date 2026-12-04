@@ -64,9 +64,12 @@ impl Hyprland {
         Ok(Self { socket })
     }
     fn ipc(&self, request: &str) -> Result<String> {
+        self.ipc_timeout(request, Duration::from_secs(3))
+    }
+    fn ipc_timeout(&self, request: &str, timeout: Duration) -> Result<String> {
         let mut s = UnixStream::connect(&self.socket)
             .with_context(|| format!("connecting to {}", self.socket.display()))?;
-        let timeout = Some(Duration::from_secs(3));
+        let timeout = Some(timeout.max(Duration::from_micros(1)));
         s.set_read_timeout(timeout)?;
         s.set_write_timeout(timeout)?;
         s.write_all(request.as_bytes())?;
@@ -135,6 +138,11 @@ impl Hyprland {
             previous = stamp;
             thread::sleep(Duration::from_millis(60));
         }
+    }
+    pub fn monitors_with_timeout(&self, timeout: Duration) -> Result<Vec<Monitor>> {
+        Ok(serde_json::from_str(
+            &self.ipc_timeout("j/monitors", timeout)?,
+        )?)
     }
     pub fn status_inputs(&self) -> Result<(Vec<Window>, Vec<Monitor>)> {
         let mut live: Vec<_> = self

@@ -107,10 +107,10 @@ fn brave_is_relaunchable_and_replaces_old_urls_and_modes() {
         .unwrap(),
         [
             "brave",
-            "--ozone-platform=wayland",
             "--class=Brave",
             "--user-data-dir=/previous",
             "--profile-directory=Profile 1",
+            "--ozone-platform=wayland",
             "--new-window",
             "data:text/html,new",
             "file:///example.htm"
@@ -133,5 +133,36 @@ fn untitled_local_and_data_navigations_have_capture_keys() {
             url: "data:text/html,%3CTITLE%3EData%20Proof%3C/TITLE%3E".into()
         }),
         "Data Proof"
+    );
+}
+#[test]
+fn legacy_bootstrap_keeps_positionals_and_session_switches() {
+    let w = freeze_thaw_core::model::Window {
+        class: "chromium".into(),
+        cmd: Some(
+            [
+                "chromium",
+                "--restore-last-session",
+                "--app=https://a.invalid",
+                "https://b.invalid",
+                "--",
+                "literal",
+            ]
+            .map(str::to_owned)
+            .to_vec(),
+        ),
+        ..Default::default()
+    };
+    let p = browsers::profile(&w, false).unwrap();
+    let args = browsers::launch_args(&w, &p, browsers::Mode::Legacy).unwrap();
+    assert_eq!(
+        &args[3..],
+        [
+            "--restore-last-session",
+            "--app=https://a.invalid",
+            "https://b.invalid",
+            "--",
+            "literal"
+        ]
     );
 }

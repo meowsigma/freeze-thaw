@@ -9,9 +9,12 @@ pub struct Window {
     pub floating: bool,
     pub at: [i32; 2],
     pub size: [i32; 2],
+    #[serde(default)]
     pub pid: u32,
+    #[serde(default)]
     pub address: String,
     pub workspace: i32,
+    #[serde(default = "unknown_monitor")]
     pub monitor: i32,
     #[serde(default)]
     pub monitor_name: String,
@@ -47,6 +50,8 @@ pub struct Monitor {
 pub struct Workspace {
     pub id: i32,
     #[serde(default)]
+    pub windows: usize,
+    #[serde(default)]
     pub monitor: String,
 }
 pub fn tracked(e: &Window) -> bool {
@@ -57,4 +62,7 @@ pub fn launchable(e: &Window) -> bool {
 }
 pub fn sort_windows(wins: &mut [Window]) {
     wins.sort_by_key(|e| (e.workspace, e.at));
+}
+fn unknown_monitor() -> i32 {
+    -1
 }

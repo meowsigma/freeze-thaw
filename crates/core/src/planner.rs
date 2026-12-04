@@ -124,13 +124,13 @@ pub fn neighbor(e: &Window, candidates: &[(usize, &Window)]) -> Option<(usize, D
         .map(|(_, i, d)| (i, d))
 }
 
-/// Choose an empty numbered workspace. Override is fail-closed, never an occupied workspace.
+/// Choose an empty normal workspace, excluding the three primary workspaces.
 pub fn stray_workspace(occupied: &[i32], restoring: &[i32], requested: Option<i32>) -> Option<i32> {
-    let available = |i: &i32| *i > 0 && !occupied.contains(i) && !restoring.contains(i);
-    match requested {
-        Some(i) => Some(i).filter(available),
-        None => (1..=i32::MAX).find(available),
-    }
+    let available =
+        |i: &i32| (4..i32::MAX).contains(i) && !occupied.contains(i) && !restoring.contains(i);
+    requested
+        .filter(available)
+        .or_else(|| (4..i32::MAX).find(available))
 }
 #[derive(Debug, PartialEq, Eq)]
 pub enum Retry {

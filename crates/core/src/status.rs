@@ -75,12 +75,22 @@ pub fn write_status(
 ) -> Result<Value> {
     let src = store.source();
     let data = src.as_deref().and_then(load::<Snapshot>);
-    let path = src.as_deref().and_then(Path::to_str);
+    write_status_for(store, live, monitors, now, src.as_deref(), data.as_ref())
+}
+pub fn write_status_for(
+    store: &Store,
+    live: &[Window],
+    monitors: &[Monitor],
+    now: f64,
+    src: Option<&Path>,
+    data: Option<&Snapshot>,
+) -> Result<Value> {
+    let path = src.and_then(Path::to_str);
     let mut out = build_status(
-        path.zip(data.as_ref()).map(|(p, d)| {
+        path.zip(data).map(|(p, d)| {
             (
                 p,
-                if src.as_deref().and_then(Path::parent) == Some(store.path("freezes").as_path()) {
+                if src.and_then(Path::parent) == Some(store.path("freezes").as_path()) {
                     "freeze"
                 } else {
                     "auto"
@@ -100,7 +110,7 @@ pub fn write_status(
                 .rev()
                 .filter_map(|p| {
                     let mut i = info(&p, &load(&p)?);
-                    i["current"] = json!(src.as_ref() == Some(&p));
+                    i["current"] = json!(src == Some(&p));
                     Some(i)
                 })
                 .collect::<Vec<_>>()

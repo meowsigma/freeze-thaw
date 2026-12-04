@@ -1,0 +1,433 @@
+use crate::{
+    Hyprland, apps,
+    browsers::{self, BrowserGroup, Mode, Profile},
+};
+use anyhow::Result;
+use chrono::{Local, NaiveDateTime, TimeZone};
+use freeze_thaw_core::{
+    backend::Backend,
+    matching::{browser_family, pair},
+    model::{Monitor, Snapshot, Window, launchable, sort_windows, tracked},
+};
+use regex_lite::{Captures, Regex};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashSet},
+    path::Path,
+    sync::LazyLock,
+};
+
+#[derive(Clone, Debug)]
+pub(crate) struct Launch {
+    pub(crate) argv: Vec<String>,
+    startup: Option<(String, Vec<String>)>,
+    fallback: Option<bool>,
+}
+impl Launch {
+    fn new(argv: Vec<String>) -> Self {
+        Self {
+            argv,
+            startup: None,
+            fallback: None,
+        }
+    }
+    fn preview(&self) -> Value {
+        let redact = |a: &[String]| a.iter().map(|s| display_arg(s)).collect::<Vec<_>>();
+        let mut v = json!({"argv":redact(&self.argv)});
+        if let Some((mode, argv)) = &self.startup {
+            v["startup_mode"] = json!(mode);
+            v["startup_argv"] = json!(redact(argv));
+        }
+        if let Some(fallback) = self.fallback {
+            v["fallback_if_no_match"] = json!(fallback);
+        }
+        v
+    }
+}
+pub(crate) struct ClassGroup {
+    pub(crate) members: Vec<usize>,
+    pub(crate) startup: Option<Vec<String>>,
+}
+pub struct ThawPlan {
+    pub(crate) saved: Vec<Window>,
+    pub(crate) baseline: Vec<Window>,
+    pub(crate) monitors: Vec<Monitor>,
+    pub(crate) matched: Vec<Option<usize>>,
+    pub(crate) launches: BTreeMap<usize, Launch>,
+    pub(crate) reasons: BTreeMap<usize, String>,
+    pub(crate) browsers: Vec<BrowserGroup>,
+    pub(crate) classes: Vec<ClassGroup>,
+    pub(crate) cold: BTreeSet<i32>,
+    profiles: BTreeMap<usize, Option<Profile>>,
+    pub(crate) sessions: BTreeMap<usize, Value>,
+}
+impl Hyprland {
+    /// Build without dispatching, launching, migrating or writing state.
+    pub fn build_thaw_plan(&self, snapshot: &Snapshot, only: &[i32]) -> Result<ThawPlan> {
+        let mut windows = self.windows()?;
+        browsers::add_identities(&mut windows);
+        Ok(ThawPlan::build(
+            snapshot,
+            only,
+            windows,
+            self.monitors().unwrap_or_default(),
+        ))
+    }
+}
+impl ThawPlan {
+    fn build(
+        snapshot: &Snapshot,
+        only: &[i32],
+        baseline: Vec<Window>,
+        monitors: Vec<Monitor>,
+    ) -> Self {
+        let mut saved: Vec<_> = snapshot
+            .windows
+            .iter()
+            .filter(|w| only.is_empty() || only.contains(&w.workspace))
+            .cloned()
+            .collect();
+        sort_windows(&mut saved);
+        let live: Vec<_> = baseline
+            .iter()
+            .enumerate()
+            .filter(|(_, w)| tracked(w))
+            .collect();
+        let mut matching = saved.clone();
+        browsers::add_saved_identities(&mut matching);
+        let matched: Vec<_> = pair(
+            &matching,
+            &live.iter().map(|(_, w)| (*w).clone()).collect::<Vec<_>>(),
+        )
+        .into_iter()
+        .map(|j| j.map(|j| live[j].0))
+        .collect();
+        let cold = saved
+            .iter()
+            .filter(|w| w.workspace > 0)
+            .map(|w| w.workspace)
+            .filter(|ws| {
+                !baseline.iter().any(|w| w.workspace == *ws && !w.floating)
+                    && !saved.iter().zip(&matched).any(|(w, m)| {
+                        w.workspace == *ws && m.is_some_and(|j| baseline[j].workspace == *ws)
+                    })
+            })
+            .collect::<BTreeSet<_>>();
+        let mut running: HashSet<_> = live.iter().map(|(_, w)| w.class.clone()).collect();
+        let mut launches = BTreeMap::new();
+        let mut reasons = BTreeMap::new();
+        let mut profiles = BTreeMap::new();
+        let mut sessions = BTreeMap::new();
+        let mut pending_browser = BTreeMap::<_, Vec<_>>::new();
+        let mut pending_cold = BTreeMap::<_, Vec<_>>::new();
+        for (n, e) in saved.iter().enumerate() {
+            let key = apps::normalize_argv(e.cmd.clone().unwrap_or_default());
+            if e.class == "foot"
+                && let Some(session) = apps::resume_info(e.shell_cmd.as_deref().unwrap_or_default())
+            {
+                sessions.insert(n, session);
+            }
+            if browser_family(&Window {
+                cmd: Some(key.clone()),
+                ..e.clone()
+            })
+            .is_some()
+            {
+                profiles.insert(n, browsers::profile(e, false));
+            }
+            if matched[n].is_some() {
+                continue;
+            }
+            let reason = if !launchable(e) {
+                "restore policy excludes this class".into()
+            } else if e.class == "foot" {
+                let mut argv = vec![
+                    "foot".into(),
+                    format!(
+                        "--working-directory={}",
+                        e.cwd
+                            .clone()
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| apps::home().display().to_string())
+                    ),
+                ];
+                let shell = e.shell_cmd.as_ref().filter(|s| !s.is_empty());
+                if let Some(cmd) = shell {
+                    argv.extend(["bash".into(), "-ic".into(), format!("{cmd}; exec bash")]);
+                }
+                if let Some(binary) = ["foot", "bash"]
+                    .into_iter()
+                    .take(if shell.is_some() { 2 } else { 1 })
+                    .find(|b| !apps::executable(b))
+                {
+                    format!("missing binary: {binary}")
+                } else {
+                    launches.insert(n, Launch::new(argv));
+                    continue;
+                }
+            } else if let Some(profile) = profiles.get(&n) {
+                if let Some(p) = profile {
+                    match browsers::launch_args(e, p, Mode::Window) {
+                        Some(args) if apps::executable(&args[0]) => {
+                            pending_browser.entry(p.root.clone()).or_default().push(n);
+                            launches.insert(n, Launch::new(args));
+                            continue;
+                        }
+                        Some(args) => format!("missing binary: {}", args[0]),
+                        None if key.is_empty() => "no saved launch command".into(),
+                        None => "invalid saved browser tabs".into(),
+                    }
+                } else {
+                    "invalid browser profile or user-data directory".into()
+                }
+            } else if key.is_empty() {
+                "no saved launch command".into()
+            } else if !apps::executable(&key[0]) {
+                format!("missing binary: {}", key[0])
+            } else {
+                if cold.contains(&e.workspace) {
+                    pending_cold.entry(e.class.clone()).or_default().push(n);
+                }
+                continue;
+            };
+            reasons.insert(n, reason);
+        }
+        let mut browsers = Vec::new();
+        for members in pending_browser.into_values() {
+            let p = profiles[&members[0]].clone().unwrap();
+            let group = BrowserGroup::new(&saved, p, members);
+            if let Some((mode, argv)) = &group.bootstrap {
+                for i in &group.members {
+                    let l = launches.get_mut(i).unwrap();
+                    l.startup = Some((mode.name().into(), argv.clone()));
+                    l.fallback = Some(*mode != Mode::Idle);
+                }
+            }
+            browsers.push(group);
+        }
+        let mut classes = Vec::new();
+        for (class, members) in pending_cold {
+            let key = apps::normalize_argv(saved[members[0]].cmd.clone().unwrap_or_default());
+            let startup = running.insert(class).then(|| key.clone());
+            let mut argv = key;
+            argv.push("--new-window".into());
+            for i in &members {
+                let mut launch = Launch::new(argv.clone());
+                launch.fallback = Some(true);
+                launch.startup = startup.clone().map(|a| ("class".into(), a));
+                launches.insert(*i, launch);
+            }
+            classes.push(ClassGroup { members, startup });
+        }
+        for (n, e) in saved.iter().enumerate() {
+            if matched[n].is_some() || reasons.contains_key(&n) || launches.contains_key(&n) {
+                continue;
+            }
+            let mut argv = apps::normalize_argv(e.cmd.clone().unwrap_or_default());
+            if !running.insert(e.class.clone()) {
+                argv.push("--new-window".into());
+            }
+            launches.insert(n, Launch::new(argv));
+        }
+        Self {
+            saved,
+            baseline,
+            monitors,
+            matched,
+            launches,
+            reasons,
+            browsers,
+            classes,
+            cold,
+            profiles,
+            sessions,
+        }
+    }
+    pub fn preview(&self, path: &Path, snapshot: &Snapshot) -> Value {
+        let missing: BTreeSet<_> = self
+            .saved
+            .iter()
+            .filter_map(|w| {
+                (!w.monitor_name.is_empty()
+                    && !self.monitors.iter().any(|m| m.name == w.monitor_name))
+                .then_some(&w.monitor_name)
+            })
+            .collect();
+        let mut warnings = vec![];
+        if !missing.is_empty() {
+            warnings.push(format!(
+                "Missing monitors: {}",
+                missing
+                    .iter()
+                    .map(|s| s.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        let timestamp = NaiveDateTime::parse_from_str(&snapshot.saved, "%F %T")
+            .ok()
+            .and_then(|t| Local.from_local_datetime(&t).latest())
+            .or_else(|| Some(std::fs::metadata(path).ok()?.modified().ok()?.into()));
+        let age = timestamp.map_or(0, |t| (Local::now() - t).num_seconds().max(0));
+        if age >= 86400 {
+            warnings.push(format!(
+                "Old source snapshot: {}d {}h old",
+                age / 86400,
+                (age / 3600) % 24
+            ));
+        }
+        let name = |id| {
+            self.monitors
+                .iter()
+                .find(|m| m.id == id)
+                .map(|m| m.name.as_str())
+        };
+        let mut windows = vec![];
+        for (i, e) in self.saved.iter().enumerate() {
+            let monitor = if e.monitor_name.is_empty() {
+                name(e.monitor)
+            } else {
+                Some(e.monitor_name.as_str())
+            };
+            let mut title = short_title(&e.title, 64);
+            if title.is_empty() {
+                title.clone_from(&e.class);
+            }
+            let mut row = json!({"workspace":e.workspace,"monitor":monitor,"at":e.at,"size":e.size,"class":e.class,"title":title});
+            if let Some(j) = self.matched[i] {
+                let c = &self.baseline[j];
+                row["action"] = json!("already_open");
+                row["current"] = json!({"workspace":c.workspace,"monitor":name(c.monitor),"at":c.at,"size":c.size});
+            } else if let Some(l) = self.launches.get(&i) {
+                row["action"] = json!("will_relaunch");
+                row["launch"] = l.preview();
+            } else {
+                let reason = &self.reasons[&i];
+                row["action"] = json!("cannot_relaunch");
+                row["reason"] = json!(reason);
+                if reason.starts_with("missing binary:") {
+                    warnings.push(format!("ws{} {}: {reason}", e.workspace, e.class));
+                }
+            }
+            if let Some(profile) = self.profiles.get(&i) {
+                let urls = e
+                    .extra
+                    .get("tabs")
+                    .and_then(Value::as_array)
+                    .map(Vec::as_slice)
+                    .unwrap_or_default();
+                let titles: Vec<_> = urls
+                    .iter()
+                    .enumerate()
+                    .map(|(n, u)| {
+                        e.extra
+                            .get("tab_titles")
+                            .and_then(|v| v.get(n))
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty() && Some(*s) != u.as_str())
+                            .map(|s| short_title(s, 100))
+                            .unwrap_or_else(|| {
+                                u.as_str()
+                                    .map_or_else(|| "[invalid URL]".into(), url_caption)
+                            })
+                    })
+                    .collect();
+                row["browser"] = json!({"user_data_dir":profile.as_ref().map(|p| &p.root),"profile":profile.as_ref().map(|p| p.name.as_deref().unwrap_or("Default (implicit)")),"tab_count":urls.len(),"active_index":if urls.is_empty() { Value::Null } else { e.extra.get("active").cloned().unwrap_or(json!(0)) },"tabs":titles});
+                if urls.is_empty() {
+                    let warning = "no saved tabs: will rely on browser session restore";
+                    row["browser"]["warning"] = json!(warning);
+                    warnings.push(format!("ws{} {}: {warning}", e.workspace, e.class));
+                }
+            }
+            if let Some(session) = self.sessions.get(&i) {
+                row["session"] = session.clone();
+                let agent = session["agent"].as_str().unwrap_or_default();
+                if session["found"] == false {
+                    warnings.push(format!(
+                        "ws{} {agent}: session {} not found",
+                        e.workspace,
+                        session["id"].as_str().unwrap_or_default()
+                    ));
+                }
+                if !apps::executable(agent) {
+                    warnings.push(format!("ws{} foot: missing binary: {agent}", e.workspace));
+                }
+            }
+            windows.push(row);
+        }
+        let mut seen = HashSet::new();
+        warnings.retain(|w| seen.insert(w.clone()));
+        json!({"source":{"file":path,"saved":snapshot.saved,"name":snapshot.name,"age_seconds":age},"windows":windows,"missing_monitors":missing,"warnings":warnings})
+    }
+}
+
+static URL: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(?i)\b(?:[a-z][a-z0-9+.-]*://|data:)[^\s\x22'<>]+"#).unwrap());
+fn url_caption(s: &str) -> String {
+    let Some((scheme, rest)) = s.split_once(':') else {
+        return "[URL]".into();
+    };
+    if let Some(rest) = rest.strip_prefix("//") {
+        let host = rest
+            .split(['/', '?', '#'])
+            .next()
+            .unwrap_or_default()
+            .rsplit('@')
+            .next()
+            .unwrap_or_default();
+        if let Some(host) = host.strip_prefix('[') {
+            return host
+                .split_once(']')
+                .map_or_else(|| "[URL]".into(), |(h, _)| h.to_lowercase());
+        }
+        let host = host.split(':').next().unwrap_or_default();
+        if !host.is_empty() {
+            return host.to_lowercase();
+        }
+    }
+    format!("{}:", scheme.to_ascii_lowercase())
+}
+fn short_title(s: &str, limit: usize) -> String {
+    URL.replace_all(s, |c: &Captures| url_caption(&c[0]))
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(limit)
+        .collect()
+}
+fn display_arg(s: &str) -> String {
+    URL.replace_all(s, |c: &Captures| {
+        let s = &c[0];
+        if s.contains(['?', '#'])
+            || s.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("data:"))
+            || s.split_once("://")
+                .is_some_and(|(_, a)| a.split('/').next().is_some_and(|a| a.contains('@')))
+        {
+            format!("<{}: redacted URL>", url_caption(s))
+        } else {
+            s.into()
+        }
+    })
+    .into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn preview_hides_url_details_without_changing_launch_args() {
+        let arg = "agent https://name:secret@Example.org/a?secret=x#x";
+        assert_eq!(display_arg(arg), "agent <example.org: redacted URL>");
+        assert_eq!(
+            short_title("  Tab https://EXAMPLE.org/a?secret=x", 64),
+            "Tab example.org"
+        );
+        assert_eq!(display_arg("file:///test.htm"), "file:///test.htm");
+        assert_eq!(
+            display_arg("data:text/html,password"),
+            "<data:: redacted URL>"
+        );
+        assert_eq!(Launch::new(vec![arg.to_owned()]).argv, [arg]);
+    }
+}

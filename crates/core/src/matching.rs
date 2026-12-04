@@ -25,10 +25,7 @@ pub fn class_key(s: &str) -> &str {
         "brave-origin-bin" | "brave-origin-browser" => "brave-origin",
         "microsoft-edge-stable" | "msedge" => "microsoft-edge",
         "vivaldi-stable" => "vivaldi",
-        k => BROWSER_ROOTS
-            .iter()
-            .find(|(a, _)| *a == k)
-            .map_or(s, |(a, _)| *a),
+        _ => s,
     }
 }
 pub fn browser_family(w: &Window) -> Option<&'static str> {
@@ -44,9 +41,10 @@ pub fn browser_family(w: &Window) -> Option<&'static str> {
     [w.class.as_str(), exe.rsplit('/').next().unwrap_or("")]
         .into_iter()
         .find_map(|s| {
+            let lower = s.to_ascii_lowercase();
             BROWSER_ROOTS
                 .iter()
-                .find(|(k, _)| *k == class_key(s))
+                .find(|(k, _)| *k == class_key(&lower))
                 .map(|(k, _)| *k)
         })
 }
@@ -119,7 +117,10 @@ pub fn norm_title(t: &str) -> &str {
 }
 pub fn same_title(a: &Window, b: &Window) -> bool {
     let a = norm_title(&a.title);
-    !generic_title(a) && a.eq_ignore_ascii_case(norm_title(&b.title))
+    !matches!(
+        a.to_lowercase().as_str(),
+        "" | "foot" | "sigma@sigma-ball:~" | "new tab"
+    ) && a == norm_title(&b.title)
 }
 pub fn pair(saved: &[Window], live: &[Window]) -> Vec<Option<usize>> {
     let mut scores = vec![];
@@ -134,12 +135,13 @@ pub fn pair(saved: &[Window], live: &[Window]) -> Vec<Option<usize>> {
             if browser && profiles_conflict(a, b) {
                 continue;
             }
-            let title = if browser {
-                let t = browser_title(&a.title);
-                distinguishable(&t) && t == browser_title(&b.title)
-            } else {
-                same_title(a, b)
-            };
+            if browser && !address && browser_title(&a.title) != browser_title(&b.title) {
+                continue;
+            }
+            if a.class == "foot" && !(pid || same_title(a, b)) {
+                continue;
+            }
+            let title = a.title == b.title;
             let workspace = a.workspace == b.workspace;
             let distance =
                 a.at.into_iter()
@@ -147,24 +149,22 @@ pub fn pair(saved: &[Window], live: &[Window]) -> Vec<Option<usize>> {
                     .zip(b.at.into_iter().chain(b.size))
                     .map(|(a, b)| u64::from(a.abs_diff(b)))
                     .sum::<u64>();
-            if !(address || title || (a.class == "foot" && pid && workspace && distance == 0)) {
-                continue;
-            }
             scores.push((
                 address,
                 pid,
                 workspace,
                 title,
                 Reverse(distance),
-                Reverse(i),
-                Reverse(j),
+                i,
+                b.address.as_str(),
+                j,
             ));
         }
     }
     scores.sort_unstable_by(|a, b| b.cmp(a));
     let mut used = HashSet::new();
     let mut out = vec![None; saved.len()];
-    for (_, _, _, _, _, Reverse(i), Reverse(j)) in scores {
+    for (_, _, _, _, _, i, _, j) in scores {
         if out[i].is_none() && used.insert(j) {
             out[i] = Some(j);
         }

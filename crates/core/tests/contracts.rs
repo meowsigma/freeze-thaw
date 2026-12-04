@@ -121,12 +121,13 @@ fn browser_aliases_distinguish_profiles_even_with_shared_pids() {
     assert_ne!(class_key("brave-origin-bin"), class_key("brave"));
 }
 #[test]
-fn stray_workspace_prefers_lowest_empty_and_rejects_unsafe_overrides() {
+fn stray_workspace_protects_home_workspaces_and_falls_back_on_unsafe_overrides() {
     let (o, r) = ([1, 3, 8, -98], [2, 4, 7]);
     assert_eq!(stray_workspace(&o, &r, None), Some(5));
     assert_eq!(stray_workspace(&o, &r, Some(6)), Some(6));
-    for id in [-1, 7, 8] {
-        assert_eq!(stray_workspace(&o, &r, Some(id)), None);
+    assert_eq!(stray_workspace(&[], &[], None), Some(4));
+    for id in [-1, 3, 7, 8] {
+        assert_eq!(stray_workspace(&o, &r, Some(id)), Some(5));
     }
 }
 #[test]

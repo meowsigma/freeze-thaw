@@ -2,12 +2,13 @@ use crate::{
     Hyprland, apps,
     browsers::{self, Launches},
     hypr::quote,
+    plan::{ClassGroup, Launch, ThawPlan},
 };
 use anyhow::{Context, Result};
 use freeze_thaw_core::{
     backend::{Backend, Placement},
-    model::{Monitor, Window},
-    planner::{self, Action, Dock, Retry},
+    model::{Monitor, Snapshot, Window, launchable},
+    planner::{self, Dock, Retry},
     status::label,
 };
 use serde_json::{Value, json};
@@ -25,6 +26,7 @@ pub struct Outcome {
     pub items: Vec<Value>,
     pub layout: BTreeMap<i32, Value>,
     pub diagnostics: Vec<String>,
+    pub strays: Vec<Value>,
 }
 #[derive(Default)]
 struct Work {
@@ -37,6 +39,11 @@ struct Run {
     owned: Launches,
     browsers: BTreeMap<usize, Window>,
     browser_indices: BTreeSet<usize>,
+    target: BTreeSet<i32>,
+    protected: BTreeSet<i32>,
+    parked: BTreeMap<String, i32>,
+    class_windows: BTreeMap<usize, Window>,
+    class_indices: BTreeSet<usize>,
 }
 // Guard the compositor option even when restore returns an error or unwinds.
 struct Animation<'a> {
@@ -60,42 +67,79 @@ impl Drop for Animation<'_> {
 
 impl Hyprland {
     pub fn restore(&self, saved: &[Window], scope: &[i32]) -> Result<Outcome> {
-        let mut existing = self.windows()?;
-        browsers::add_identities(&mut existing);
+        let snapshot = Snapshot {
+            saved: String::new(),
+            name: None,
+            windows: saved.to_vec(),
+            extra: Default::default(),
+        };
+        self.execute_thaw(self.build_thaw_plan(&snapshot, scope)?)
+    }
+    pub fn execute_thaw(&self, plan: ThawPlan) -> Result<Outcome> {
+        let ThawPlan {
+            saved,
+            baseline: existing,
+            monitors,
+            matched,
+            launches,
+            reasons,
+            browsers,
+            classes,
+            cold,
+            sessions,
+            ..
+        } = plan;
+        let saved = &saved;
         let mut work = BTreeMap::<i32, Work>::new();
         let mut state = BTreeMap::new();
-        for action in planner::plan(saved, &existing, scope) {
-            match action {
-                Action::Keep(n, j) => {
-                    work.entry(saved[n].workspace)
-                        .or_default()
-                        .known
-                        .insert(n, existing[j].address.clone());
-                    state.insert(n, "open");
+        let mut out = Outcome::default();
+        for (n, e) in saved.iter().enumerate().filter(|(_, e)| launchable(e)) {
+            let w = work.entry(e.workspace).or_default();
+            let status = match matched[n] {
+                Some(j) if e.workspace == existing[j].workspace => {
+                    w.known.insert(n, existing[j].address.clone());
+                    "open"
                 }
-                Action::Elsewhere(n) => {
-                    work.entry(saved[n].workspace).or_default();
-                    state.insert(n, "elsewhere");
+                Some(_) => "elsewhere",
+                None => {
+                    if launches.contains_key(&n) {
+                        w.launch.push(n);
+                    } else if let Some(reason) = reasons.get(&n) {
+                        out.diagnostics
+                            .push(format!("saved#{n} {}: {reason}", e.class));
+                    }
+                    "failed"
                 }
-                Action::Launch(n) => {
-                    work.entry(saved[n].workspace).or_default().launch.push(n);
-                    state.insert(n, "failed");
-                }
+            };
+            state.insert(n, status);
+        }
+        for (n, session) in sessions {
+            if launches.contains_key(&n) && session["found"] == false {
+                out.diagnostics.push(format!(
+                    "saved#{n}: {} session {} not found; attempting saved command",
+                    session["agent"], session["id"]
+                ));
             }
         }
-        let mut out = Outcome::default();
-        if work.values().any(|w| !w.launch.is_empty()) {
-            let monitors = self.monitors()?;
+        if !launches.is_empty() {
             let focus = self.focus_before()?;
-            let occupied: Vec<_> = existing.iter().map(|w| w.workspace).collect();
-            let targets: Vec<_> = work.keys().copied().chain(scope.iter().copied()).collect();
+            let occupied: Vec<_> = existing
+                .iter()
+                .map(|w| w.workspace)
+                .chain(monitors.iter().map(|m| m.active.id))
+                .chain(
+                    self.workspaces()?
+                        .into_iter()
+                        .filter(|w| w.windows > 0)
+                        .map(|w| w.id),
+                )
+                .collect();
+            let targets: Vec<_> = saved.iter().map(|e| e.workspace).collect();
             let chosen = env::var("WL_STRAY_WS")
                 .ok()
-                .map(|s| s.parse::<i32>())
-                .transpose()
-                .context("WL_STRAY_WS must be a positive workspace number")?;
+                .and_then(|s| s.trim().parse().ok());
             let stage = planner::stray_workspace(&occupied, &targets, chosen)
-                .context("WL_STRAY_WS is occupied, invalid, or among restored workspaces")?;
+                .context("no empty normal workspace")?;
             let on = self.query::<Value>("getoption animations:enabled")?["bool"]
                 .as_bool()
                 .context("unknown Hyprland animations option")?;
@@ -107,31 +151,55 @@ impl Hyprland {
                 stage,
                 owned: Launches::new(&existing),
                 browsers: BTreeMap::new(),
-                browser_indices: BTreeSet::new(),
+                browser_indices: browsers
+                    .iter()
+                    .flat_map(|g| g.members.iter().copied())
+                    .collect(),
+                target: targets.into_iter().collect(),
+                protected: monitors.iter().map(|m| m.active.id).collect(),
+                parked: BTreeMap::new(),
+                class_windows: BTreeMap::new(),
+                class_indices: classes
+                    .iter()
+                    .flat_map(|g| g.members.iter().copied())
+                    .collect(),
             };
             let result = (|| {
-                let need: Vec<_> = work
-                    .values()
-                    .flat_map(|w| w.launch.iter().copied())
-                    .filter(|i| browsers::profile(&saved[*i], false).is_some())
-                    .collect();
-                run.browser_indices.extend(need.iter().copied());
                 run.browsers = browsers::restore_browsers(
                     self,
                     saved,
-                    &need,
+                    &browsers,
+                    &launches,
                     stage,
                     &mut run.owned,
                     &mut out.diagnostics,
                 )?;
+                self.restore_classes(
+                    saved,
+                    &classes,
+                    &launches,
+                    &monitors,
+                    &mut run,
+                    &mut out.diagnostics,
+                )?;
                 self.park(&mut run, &mut out.diagnostics)?;
-                self.restore_work(saved, work, &monitors, &mut state, &mut out, &mut run)
+                self.restore_work(
+                    saved, work, &monitors, &mut state, &mut out, &mut run, &launches, &cold,
+                )
             })();
             let view = self.return_views(&monitors, focus.as_deref());
             let animations = animation.restore();
             result?;
             view?;
             animations?;
+            let mut counts = BTreeMap::<_, usize>::new();
+            for ws in run.parked.values() {
+                *counts.entry(*ws).or_default() += 1;
+            }
+            out.strays = counts
+                .into_iter()
+                .map(|(ws, count)| json!({"workspace":ws,"count":count}))
+                .collect();
         } else {
             for (ws, w) in &work {
                 let desired: Vec<_> = w
@@ -141,7 +209,11 @@ impl Hyprland {
                     .collect();
                 let diff = planner::verify_layout(*ws, &desired, &existing);
                 out.off += diff.different.len();
-                out.layout.insert(*ws, layout(&diff, 0, false));
+                let missing = state
+                    .iter()
+                    .filter(|(i, s)| saved[**i].workspace == *ws && **s == "failed")
+                    .count();
+                out.layout.insert(*ws, layout(&diff, missing, false));
             }
         }
         for (i, s) in state {
@@ -185,6 +257,7 @@ impl Hyprland {
         );
         Ok(())
     }
+    #[allow(clippy::too_many_arguments)]
     fn restore_work(
         &self,
         saved: &[Window],
@@ -193,6 +266,8 @@ impl Hyprland {
         state: &mut BTreeMap<usize, &str>,
         out: &mut Outcome,
         run: &mut Run,
+        launches: &BTreeMap<usize, Launch>,
+        cold_ws: &BTreeSet<i32>,
     ) -> Result<()> {
         let mut verify = vec![];
         for (ws, mut w) in work {
@@ -213,16 +288,23 @@ impl Hyprland {
                 .windows()?
                 .iter()
                 .any(|c| c.workspace == ws && !w.known.values().any(|a| a == &c.address));
-            let cold = w.known.is_empty() && !has_unrelated;
+            let cold = cold_ws.contains(&ws);
             let mut fresh = BTreeSet::new();
-            let mut missing = 0;
+            let mut missing = state
+                .iter()
+                .filter(|(i, s)| {
+                    saved[**i].workspace == ws && **s == "failed" && !launches.contains_key(i)
+                })
+                .count();
             for i in w.launch {
                 let e = &saved[i];
                 let found = if run.browser_indices.contains(&i) {
                     Ok(run.browsers.remove(&i))
+                } else if run.class_indices.contains(&i) {
+                    Ok(run.class_windows.remove(&i))
                 } else {
                     self.scope(ws, mon, !has_unrelated)?;
-                    apps::launch(self, e, &mut run.owned)
+                    apps::launch_planned(self, e, &launches[&i].argv, &mut run.owned)
                 };
                 match found {
                     Ok(Some(c)) => {
@@ -389,29 +471,148 @@ impl Hyprland {
         }
         Ok(())
     }
+    fn restore_classes(
+        &self,
+        saved: &[Window],
+        groups: &[ClassGroup],
+        launches: &BTreeMap<usize, Launch>,
+        monitors: &[Monitor],
+        run: &mut Run,
+        log: &mut Vec<String>,
+    ) -> Result<()> {
+        use std::{
+            thread,
+            time::{Duration, Instant},
+        };
+        for group in groups {
+            let first = &saved[group.members[0]];
+            let mon = monitors.iter().find(|m| {
+                m.name == first.monitor_name
+                    || (first.monitor_name.is_empty() && m.id == first.monitor)
+            });
+            self.scope(first.workspace, mon.map(|m| m.name.as_str()), true)?;
+            let mut seen: BTreeSet<_> = self.windows()?.into_iter().map(|w| w.address).collect();
+            let mut found = Vec::new();
+            if let Some(argv) = &group.startup {
+                match apps::spawn_argv(argv) {
+                    Ok(pid) => run.owned.track(pid),
+                    Err(e) => log.push(format!("{} startup: {e:#}", first.class)),
+                }
+            }
+            let start = Instant::now();
+            let mut changed = start;
+            while start.elapsed() < Duration::from_secs(25)
+                && changed.elapsed() < Duration::from_secs(5)
+                && found.len() < group.members.len()
+            {
+                for c in self
+                    .windows()?
+                    .into_iter()
+                    .filter(|c| c.class == first.class)
+                {
+                    if seen.insert(c.address.clone()) {
+                        changed = Instant::now();
+                        run.owned.pick(&c.address);
+                        found.push(c);
+                    }
+                }
+                if found.len() < group.members.len() {
+                    thread::sleep(Duration::from_millis(300));
+                }
+            }
+            while found.len() < group.members.len() {
+                match apps::launch_planned(
+                    self,
+                    first,
+                    &launches[&group.members[0]].argv,
+                    &mut run.owned,
+                ) {
+                    Ok(Some(w)) => found.push(w),
+                    Ok(None) => break,
+                    Err(e) => {
+                        log.push(format!("{} fallback: {e:#}", first.class));
+                        break;
+                    }
+                }
+            }
+            let mut pairs = Vec::new();
+            for (rank, i) in group.members.iter().copied().enumerate() {
+                for (j, c) in found.iter().enumerate() {
+                    let exact = freeze_thaw_core::matching::same_title(&saved[i], c);
+                    pairs.push((exact, std::cmp::Reverse(rank), i, j));
+                }
+            }
+            pairs.sort_unstable_by(|a, b| b.cmp(a));
+            let mut used = BTreeSet::new();
+            for (_, _, i, j) in pairs {
+                if let std::collections::btree_map::Entry::Vacant(slot) = run.class_windows.entry(i)
+                    && used.insert(j)
+                {
+                    let c = &found[j];
+                    self.place(&c.address, Placement::Float(true))?;
+                    slot.insert(c.clone());
+                }
+            }
+        }
+        Ok(())
+    }
     fn park(&self, run: &mut Run, log: &mut Vec<String>) -> Result<()> {
         let current = self.windows()?;
-        // Avoid sending any windows into a workspace that gained a concurrent unrelated client.
-        let safe = current
+        let pending: Vec<_> = current
             .iter()
-            .filter(|c| c.workspace == run.stage)
-            .all(|c| run.owned.owns(c) || run.browsers.values().any(|b| b.address == c.address));
-        for w in &current {
-            if !run.owned.owns(w) {
+            .filter(|w| run.owned.owns(w) && !run.parked.contains_key(&w.address))
+            .collect();
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let occupied: Vec<_> = current
+            .iter()
+            .filter(|w| {
+                !run.owned.owns(w)
+                    && run.parked.get(&w.address) != Some(&w.workspace)
+                    && !run
+                        .browsers
+                        .values()
+                        .any(|b| b.address == w.address && w.workspace == run.stage)
+            })
+            .map(|w| w.workspace)
+            .chain(run.protected.iter().copied())
+            .chain(
+                self.monitors()?
+                    .into_iter()
+                    .map(|m| m.active.id)
+                    .filter(|id| *id != run.stage),
+            )
+            .collect();
+        let target: Vec<_> = run.target.iter().copied().collect();
+        let requested = env::var("WL_STRAY_WS")
+            .ok()
+            .and_then(|s| s.trim().parse::<i32>().ok());
+        let available =
+            |i: &i32| (4..i32::MAX).contains(i) && !occupied.contains(i) && !target.contains(i);
+        let dest = requested
+            .filter(available)
+            .or_else(|| run.parked.values().copied().filter(available).min())
+            .or_else(|| planner::stray_workspace(&occupied, &target, None))
+            .context("no empty workspace for strays")?;
+        for w in pending {
+            if w.workspace != dest
+                && let Err(e) = self.place(&w.address, Placement::Workspace(dest))
+            {
+                log.push(format!("stray {}: {e:#}", w.address));
                 continue;
             }
-            if w.workspace != run.stage {
-                anyhow::ensure!(
-                    safe,
-                    "stray workspace {} gained an unrelated client",
-                    run.stage
-                );
-                self.place(&w.address, Placement::Workspace(run.stage))?;
-            }
-            if run.owned.parked.insert(w.address.clone()) {
+            if self
+                .windows()?
+                .iter()
+                .any(|c| c.address == w.address && c.workspace == dest)
+            {
+                run.parked.insert(w.address.clone(), dest);
+                run.owned.parked.insert(w.address.clone());
+                run.owned.pick(&w.address);
                 log.push(format!(
-                    "stray {} parked on workspace {} (follow=false)",
-                    w.address, run.stage
+                    "stray {} parked on workspace {dest} (follow=false)",
+                    w.address
                 ));
             }
         }

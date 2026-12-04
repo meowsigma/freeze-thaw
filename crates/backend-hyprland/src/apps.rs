@@ -2,13 +2,15 @@ use crate::{
     Hyprland,
     browsers::{self, Launches},
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use freeze_thaw_core::{
     backend::Backend,
     matching::class_key,
-    model::{Window, Workspace, tracked},
+    model::{Window, tracked},
     store::{load, save},
 };
+use serde_json::{Value, json};
+use std::os::unix::fs::PermissionsExt;
 use std::{
     collections::{HashMap, HashSet},
     env, fs,
@@ -72,33 +74,17 @@ fn agy(pid: u32) -> Option<String> {
 }
 fn hermes(title: &str) -> Option<String> {
     let (_, title) = title.split_once(char::is_whitespace)?;
-    let (title, _) = title.split_once('·')?;
+    let (title, _) = title.split_once(" ·")?;
     let title = title.trim().trim_end_matches('…');
-    if title.is_empty() {
-        return None;
-    }
-    // SQL literal is quoted; instr() also prevents wildcard matching from titles.
-    let title = title.replace(char::from(39), "''");
+    let title = title.replace('\'', "''");
+    let prefix = title.replace(['%', '_'], "");
     let sql = format!(
-        "SELECT id FROM (SELECT id, 0 AS priority, started_at AS stamp FROM sessions WHERE title = '{title}' UNION ALL SELECT id, 1, started_at FROM sessions WHERE instr(title, '{title}') = 1 UNION ALL SELECT session_id, 2, timestamp FROM messages WHERE role = 'user' AND instr(content, '{title}') = 1) ORDER BY priority, stamp DESC LIMIT 1;"
+        "SELECT id FROM (SELECT id, 0 AS priority, started_at AS stamp FROM sessions WHERE title = '{title}' UNION ALL SELECT id, 1, started_at FROM sessions WHERE title LIKE '{prefix}%' UNION ALL SELECT s.id, 2, s.started_at FROM sessions s WHERE (SELECT m.content FROM messages m WHERE m.session_id=s.id AND m.role='user' ORDER BY m.id LIMIT 1) LIKE '{prefix}%') ORDER BY priority, stamp DESC LIMIT 1;"
     );
-    let db = env::var_os("HERMES_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home().join(".hermes"))
-        .join("state.db");
-    let result = Command::new("sqlite3")
-        .args(["-readonly", "-batch", "-cmd", ".timeout 750"])
-        .arg(db)
-        .arg(sql)
-        .output()
-        .ok()?;
-    let sid = String::from_utf8(result.stdout).ok()?.trim().to_owned();
-    (result.status.success()
-        && !sid.is_empty()
-        && sid
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b)))
-    .then_some(sid)
+    readonly_sqlite(&home().join(".hermes/state.db"), &sql).filter(|sid| {
+        sid.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+    })
 }
 pub(crate) fn proc_key(pid: u32) -> String {
     let s = text(&proc(pid, "stat"));
@@ -129,20 +115,19 @@ pub(crate) fn capture(h: &Hyprland, state: &Path, scope: &[i32]) -> Result<Vec<W
             w.cmd = Some(argv(w.pid));
             continue;
         }
-        let args = argv(w.pid);
         let shell = children(w.pid)
             .into_iter()
             .find(|&p| matches!(comm(p).as_str(), "bash" | "sh" | "zsh" | "fish"));
         let mut cwd = home();
-        let mut agent = false;
         if let Some(pid) = shell {
             cwd = fs::read_link(proc(pid, "cwd")).unwrap_or(cwd);
-            let k = proc_key(pid);
+            let k = proc_key(pid)
+                .split_once(':')
+                .map_or_else(|| pid.to_string(), |(_, key)| key.into());
             seen.insert(k.clone());
             if let Some(child) = children(pid).first().copied() {
                 let kind = comm(child);
                 if matches!(kind.as_str(), "agy" | "hermes") {
-                    agent = true;
                     let id = if kind == "agy" {
                         agy(child)
                     } else {
@@ -161,26 +146,13 @@ pub(crate) fn capture(h: &Hyprland, state: &Path, scope: &[i32]) -> Result<Vec<W
                     });
                 } else {
                     let a = argv(child);
-                    w.shell_cmd = shlex::try_join(a.iter().map(String::as_str))
-                        .ok()
-                        .filter(|s| !s.is_empty());
+                    if !a.is_empty() {
+                        w.shell_cmd = Some(a.join(" "));
+                    }
                 }
             }
         }
         w.cwd = Some(cwd.to_string_lossy().into_owned());
-        // Preserve exact argv of an explicitly launched foot (including shell -c quoting).
-        // Avoid copying global/server flags and prefer a resolved agent resume command.
-        if !agent
-            && args
-                .first()
-                .is_some_and(|s| Path::new(s).file_name().is_some_and(|s| s == "foot"))
-            && args.len() > 1
-            && !args
-                .iter()
-                .any(|a| a == "--server" || a == "-s" || a.starts_with("--server="))
-        {
-            w.cmd = Some(args);
-        }
     }
     if scope.is_empty() {
         cache.retain(|k, _| seen.contains(k));
@@ -205,59 +177,195 @@ pub(crate) fn spawn(mut command: Command) -> Result<u32> {
     Ok(pid)
 }
 pub(crate) fn launch(h: &Hyprland, w: &Window, owned: &mut Launches) -> Result<Option<Window>> {
-    let before = h.windows()?;
-    let known: HashSet<_> = before.iter().map(|c| c.address.as_str()).collect();
-    let foot = w.class == "foot";
     let args = normalize_argv(w.cmd.clone().unwrap_or_default());
-    let command = if foot {
-        let mut c = Command::new("foot");
-        if !args.is_empty() {
-            c.args(&args[1..]);
-            if let Some(cwd) = w.cwd.as_deref().filter(|p| Path::new(p).is_dir()) {
-                c.current_dir(cwd);
-            }
-        } else {
-            c.arg(format!(
-                "--working-directory={}",
-                w.cwd
-                    .clone()
-                    .unwrap_or_else(|| home().to_string_lossy().into_owned())
-            ));
-            if let Some(cmd) = &w.shell_cmd {
-                c.args(["bash", "-ic", &format!("{cmd}; exec bash")]);
-            }
-        }
-        c
-    } else {
-        let Some(bin) = args.first() else {
-            return Ok(None);
-        };
-        let mut c = Command::new(bin);
-        c.args(&args[1..]);
-        c
-    };
-    ensure!(
-        h.query::<Workspace>("activeworkspace")?.id == w.workspace,
-        "active workspace changed before launch"
-    );
-    let pid = spawn(command)?;
+    if args.is_empty() {
+        return Ok(None);
+    }
+    launch_planned(h, w, &args, owned)
+}
+pub(crate) fn spawn_argv(args: &[String]) -> Result<u32> {
+    let mut command = Command::new(&args[0]);
+    command.args(&args[1..]);
+    spawn(command)
+}
+pub(crate) fn launch_planned(
+    h: &Hyprland,
+    w: &Window,
+    args: &[String],
+    owned: &mut Launches,
+) -> Result<Option<Window>> {
+    let known: HashSet<_> = h.windows()?.into_iter().map(|c| c.address).collect();
+    let pid = spawn_argv(args)?;
     owned.track(pid);
     let start = Instant::now();
-    while start.elapsed() < Duration::from_secs(8) {
-        let mut matches = h.windows()?.into_iter().filter(|c| {
-            c.workspace == w.workspace
-                && !known.contains(c.address.as_str())
-                && class_key(&c.class) == class_key(&w.class)
-                && owned.owns(c)
-                && c.pid == pid
-        });
-        if let Some(w) = matches.next()
-            && matches.next().is_none()
-        {
+    while start.elapsed() < Duration::from_secs(10) {
+        if let Some(w) = h.windows()?.into_iter().find(|c| {
+            !known.contains(&c.address)
+                && (if w.class == "foot" {
+                    c.pid == pid && owned.owns(c)
+                } else {
+                    class_key(&c.class) == class_key(&w.class)
+                })
+        }) {
             owned.pick(&w.address);
             return Ok(Some(w));
         }
-        thread::sleep(Duration::from_millis(100));
+        thread::sleep(Duration::from_millis(250));
     }
     Ok(None)
+}
+pub(crate) fn executable(s: &str) -> bool {
+    let test = |p: PathBuf| {
+        fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    };
+    if s.is_empty() {
+        return false;
+    }
+    if s.contains('/') {
+        return test(PathBuf::from(s));
+    }
+    env::split_paths(&env::var_os("PATH").unwrap_or_else(|| "/bin:/usr/bin".into()))
+        .any(|dir| test(dir.join(s)))
+}
+fn resume_fields(cmd: &str) -> Option<(String, String, Option<String>)> {
+    let args = shlex::split(cmd)?;
+    let agent = Path::new(args.first()?).file_name()?.to_str()?;
+    let flag = |key: &str| {
+        args.iter()
+            .enumerate()
+            .skip(1)
+            .find_map(|(i, arg)| {
+                if arg == key {
+                    args.get(i + 1).map(String::as_str)
+                } else {
+                    arg.strip_prefix(key)?.strip_prefix('=')
+                }
+            })
+            .filter(|s| !s.is_empty())
+    };
+    let id = match agent {
+        "hermes" => flag("--resume"),
+        "agy" => flag("--resume")
+            .or_else(|| flag("--conversation"))
+            .or_else(|| flag("-r")),
+        _ => None,
+    }?;
+    Some((
+        agent.into(),
+        id.into(),
+        flag("--profile").or_else(|| flag("-p")).map(str::to_owned),
+    ))
+}
+fn readonly_sqlite(db: &Path, sql: &str) -> Option<String> {
+    if !db.is_file() {
+        return None;
+    }
+    let mut uri = String::from("file:");
+    for &b in db.as_os_str().as_encoded_bytes() {
+        if b.is_ascii_alphanumeric() || b"/-_.~".contains(&b) {
+            uri.push(char::from(b));
+        } else {
+            use std::fmt::Write;
+            let _ = write!(uri, "%{b:02X}");
+        }
+    }
+    let mut wal = db.as_os_str().to_owned();
+    wal.push("-wal");
+    uri.push_str(if Path::new(&wal).exists() {
+        "?mode=ro"
+    } else {
+        "?mode=ro&immutable=1"
+    });
+    let result = Command::new("sqlite3")
+        .args([
+            "-readonly",
+            "-batch",
+            "-init",
+            "/dev/null",
+            "-cmd",
+            ".timeout 500",
+            "--",
+            &uri,
+            sql,
+        ])
+        .output()
+        .ok()?;
+    result
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&result.stdout).trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+pub(crate) fn resume_info(cmd: &str) -> Option<Value> {
+    let (agent, id, profile) = resume_fields(cmd)?;
+    let found = if agent == "hermes" {
+        let base = match profile.as_deref() {
+            Some(p) if p != "default" => home().join(".hermes/profiles").join(p),
+            _ => env::var_os("HERMES_HOME")
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| home().join(".hermes")),
+        };
+        readonly_sqlite(
+            &base.join("state.db"),
+            &format!(
+                "SELECT 1 FROM sessions WHERE id = '{}' LIMIT 1",
+                id.replace('\'', "''")
+            ),
+        )
+        .is_some()
+    } else {
+        id.len() == 36
+            && id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
+            && home()
+                .join(".gemini/antigravity-cli/conversations")
+                .join(format!("{id}.db"))
+                .is_file()
+    };
+    Some(json!({"agent":agent,"id":id,"found":found}))
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn resume_probe_uses_a_read_only_database_uri() {
+        let root = std::env::temp_dir().join(format!("freeze-thaw-db-{}", std::process::id()));
+        let db = root.join("state with a #.db");
+        std::fs::create_dir(&root).unwrap();
+        let _cleanup = DbCleanup(root);
+        let created = Command::new("sqlite3")
+            .arg(&db)
+            .arg("create table sessions (id text); insert into sessions values ('s1')")
+            .output();
+        if matches!(&created, Err(e) if e.kind()==std::io::ErrorKind::NotFound) {
+            return;
+        }
+        assert!(created.unwrap().status.success());
+        let before = fs::read(&db).unwrap();
+        assert_eq!(
+            readonly_sqlite(&db, "select id from sessions"),
+            Some("s1".into())
+        );
+        assert_eq!(
+            readonly_sqlite(&db, "delete from sessions returning id"),
+            None
+        );
+        assert_eq!(before, fs::read(&db).unwrap());
+        assert_eq!(fs::read_dir(db.parent().unwrap()).unwrap().count(), 1);
+    }
+    struct DbCleanup(PathBuf);
+    impl Drop for DbCleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    #[test]
+    fn resume_fields_accept_profiles_and_legacy_agy_flags() {
+        assert_eq!(
+            resume_fields("/usr/bin/hermes -p sandbox --resume='session 1'"),
+            Some(("hermes".into(), "session 1".into(), Some("sandbox".into())))
+        );
+        assert_eq!(resume_fields("agy --conversation x").unwrap().1, "x");
+        assert!(resume_fields("bash -c 'hermes --resume x'").is_none());
+    }
 }
