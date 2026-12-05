@@ -431,6 +431,44 @@ def overflow():
         reap(loc)
 
 
+def tab_switch():
+    loc=root/'tab-switch'; loc.mkdir()
+    d=dict(env,XDG_STATE_HOME=str(loc/'state'))
+    data=loc/'state/window-layout'
+    profile=loc/'chromium'
+    pages=[]
+    for title in ('tab-switch-first','tab-switch-second'):
+        page=loc/(title+'.html')
+        page.write_text('<title>'+title+'</title>')
+        pages.append(page.as_uri())
+    try:
+        show_workspace(3,output_names[3])
+        proc([chrome,f'--user-data-dir={profile}','--remote-debugging-port=0',
+              '--ozone-platform=wayland','--no-first-run','--no-default-browser-check',
+              '--disable-gpu','--disable-breakpad','--disable-crash-reporter',
+              '--disable-background-networking','--disable-component-update','--new-window',*pages],d,loc/'apps.log')
+        before=wait(lambda:next((c for c in rows() if c['title'].startswith('tab-switch-first - ')),None))
+        assert before['class'] in ('chromium','chromium-browser') and browser_profile(before['pid'])==str(profile)
+        assert before['workspace']['id']==3 and len(rows())==1
+        call([str(script),'freeze','--quiet'],d)
+        freeze,=(data/'freezes').glob('*.json')
+        saved=readj(freeze)
+        assert saved['hyprland_instance']==d['HYPRLAND_INSTANCE_SIGNATURE']
+        assert [(w['pid'],w['address'],w['title']) for w in saved['windows']]==[(before['pid'],before['address'],before['title'])]
+        choose_browser_tab(before['address'],1,2)
+        switched=wait(lambda:next((c for c in rows() if c['title'].startswith('tab-switch-second - ')),None))
+        assert (switched['pid'],switched['address'])==(before['pid'],before['address'])
+        plan=json.loads(call([str(script),'thaw','--dry-run','--json'],d))
+        assert [w['action'] for w in plan['windows']]==['already_open'],plan
+        call([str(script),'thaw'],d)
+        assert [(w['pid'],w['address'],w['title']) for w in rows()]==[(switched['pid'],switched['address'],switched['title'])]
+        items=readj(data/'last-thaw.json')['items']
+        assert [w['state'] for w in items]==['open'],items
+        print('tab-switch: already_open; one Chromium window, original PID/address, switched title unchanged',flush=True)
+    finally:
+        reap(loc)
+
+
 def warm_race():
     loc=root/'warm-race'; loc.mkdir()
     d=dict(env,XDG_STATE_HOME=str(loc/'state'))
@@ -619,13 +657,14 @@ try:
     west=proc([str(w/'bin/weston'),'--no-config','--backend=headless','--renderer=gl','--fake-seat',f'--shell={w}/lib/weston/kiosk-shell.so','--width=1920','--height=1080',f'--socket={socket}'],we,root/'weston.log')
     wait(lambda:(rt/socket).is_socket());boot('initial')
     cases=[(a,i) for i in range(1,4) for a in ['on','off']]+[('legacy',1)]
-    if sys.argv[1:] and sys.argv[1] in ('parity','late','cap','ws5','compat','overflow','warm-race'):
+    if sys.argv[1:] and sys.argv[1] in ('parity','late','cap','ws5','compat','overflow','warm-race','tab-switch'):
         for index,mode in enumerate(sys.argv[1:]):
             if index: end_hypr(); boot('reset-'+mode)
             if mode=='ws5': ws5_scenarios()
             elif mode=='compat': compatibility()
             elif mode=='overflow': overflow()
             elif mode=='warm-race': warm_race()
+            elif mode=='tab-switch': tab_switch()
             else: feature(mode)
             assert not rows(),rows()
         cases=[]
