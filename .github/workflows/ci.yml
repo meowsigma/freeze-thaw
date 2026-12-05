@@ -22,6 +22,40 @@ jobs:
       - name: Lint Unix installer
         if: runner.os == 'Linux'
         run: shellcheck install.sh
+      - name: Smoke-test remote Unix installer with and without jq
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          work=$(mktemp -d "$RUNNER_TEMP/freeze-thaw-remote.XXXXXX")
+          trap 'rm -rf "$work"' EXIT
+          unset FREEZE_THAW_ASSET_DIR
+          mkdir "$work/with-jq" "$work/without-jq" "$work/tools"
+          command -v jq
+          # An allowlisted PATH also hides jq when the OS ships it in /usr/bin.
+          for tool in awk chmod curl getconf ln mkdir mktemp mv readlink rm sed sh touch uname; do
+            resolved=$(command -v "$tool")
+            ln -s "$resolved" "$work/tools/$tool"
+          done
+          if [ "$RUNNER_OS" = macOS ]; then ln -s "$(command -v sysctl)" "$work/tools/sysctl"; fi
+          hash=sha256sum
+          if ! command -v "$hash" >/dev/null; then hash=shasum; fi
+          ln -s "$(command -v "$hash")" "$work/tools/$hash"
+          for mode in with-jq without-jq; do
+            (
+              export HOME="$work/$mode" XDG_CONFIG_HOME="$work/$mode/config"
+              if [ "$mode" = without-jq ]; then
+                export PATH="$work/tools"
+                if command -v jq; then exit 1; fi
+              fi
+              sh install.sh --version v0.1.0 2>"$HOME/install.stderr" || { /bin/cat "$HOME/install.stderr"; exit 1; }
+              # This tag has API digests. Falling back here would hide a parser regression.
+              if /usr/bin/grep -F "weaker integrity check" "$HOME/install.stderr"; then exit 1; fi
+              test "$("$HOME/.local/bin/freeze-thaw" --version)" = 'freeze-thaw 0.1.0'
+              sh install.sh --uninstall
+              test ! -e "$HOME/.local/bin/freeze-thaw"
+            )
+          done
       - run: cargo fmt --all --check
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace

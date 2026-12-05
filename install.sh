@@ -81,9 +81,12 @@ main() {
     trap 'rm -rf "$tmp"' EXIT
     trap 'exit 1' HUP INT TERM
     if [ -z "$asset_dir" ]; then
-        command -v jq >/dev/null 2>&1 || fail 'Remote installation requires jq; install it or use --asset-dir with verified local assets'
         curl --proto '=https' -fsSL --retry 3 "https://api.github.com/repos/$repo/releases/$release" -o "$tmp/release.json"
-        tag=$(jq -er '.tag_name | strings' "$tmp/release.json") || fail 'Release metadata has no tag'
+        if command -v jq >/dev/null 2>&1; then
+            tag=$(jq -er '.tag_name | strings' "$tmp/release.json") || fail 'Release metadata has no tag'
+        else
+            tag=$(sed -n 's/^  "tag_name": "\([a-zA-Z0-9._-]*\)",\{0,1\}$/\1/p' "$tmp/release.json")
+        fi
         case $tag in v?*) ;; *) fail 'Invalid tag in release metadata' ;; esac
         case $tag in *[!a-zA-Z0-9._-]*) fail 'Invalid tag in release metadata' ;; esac
         [ "$version" = latest ] || [ "$version" = "$tag" ] || fail 'Release metadata did not match the requested tag'
@@ -111,17 +114,54 @@ main() {
     fi
     printf 'Installed %s; add %s to PATH if needed.\n' "$exe" "$bin"
 }
+release_digest() {
+    if command -v jq >/dev/null 2>&1; then
+        jq -r --arg name "$1" '[.assets[] | select(.name == $name)]
+            | if length > 1 then error("duplicate asset name")
+              elif .[0].digest == null then ""
+              else .[0].digest end' "$tmp/release.json"
+    else
+        # GitHub pretty-prints one key per line. Read only the direct fields
+        # of each object in assets, never the release or nested uploader fields.
+        awk -v name="$1" '
+            /^  "assets": \[\],?$/ { complete = 1; exit }
+            /^  "assets": \[/ { in_assets = 1; next }
+            in_assets && /^  \],?$/ { complete = 1; exit }
+            in_assets && /^    \{$/ { asset_name = digest = ""; next }
+            in_assets && /^      "name": / {
+                asset_name = $0; sub(/^      "name": "/, "", asset_name); sub(/",?$/, "", asset_name)
+            }
+            in_assets && /^      "digest": / {
+                digest = $0; sub(/^      "digest": /, "", digest); sub(/,$/, "", digest)
+                if (digest == "null") digest = ""
+                else if (digest ~ /^".*"$/) digest = substr(digest, 2, length(digest) - 2)
+            }
+            in_assets && /^    \},?$/ && asset_name == name { matches++; result = digest }
+            END {
+                if (!complete || matches > 1) exit 1
+                print result
+            }
+        ' "$tmp/release.json"
+    fi
+}
 stage() {
     file=$1
     if [ -n "$asset_dir" ]; then
         cp "$asset_dir/$file" "$tmp/$file"
         expected=$(awk 'NR==1 {print tolower($1)}' "$asset_dir/$file.sha256")
     else
-        expected=$(jq -er --arg name "$file" '[.assets[] | select(.name == $name)]
-            | select(length == 1) | .[0].digest | strings | select(test("^sha256:[0-9a-f]{64}$"))' "$tmp/release.json") ||
-            fail "No unique SHA-256 in tagged release metadata for $file"
-        expected=${expected#sha256:}
-        curl --proto '=https' -fsSL --retry 3 "https://github.com/$repo/releases/download/$tag/$file" -o "$tmp/$file"
+        url=https://github.com/$repo/releases/download/$tag/$file
+        digest=$(release_digest "$file") || fail "Could not read tagged release digest for $file"
+        if [ -n "$digest" ]; then
+            case $digest in sha256:*) expected=${digest#sha256:} ;; *) fail "Invalid release digest for $file" ;; esac
+            case $expected in *[!0-9a-f]*) fail "Invalid release digest for $file" ;; esac
+            [ "${#expected}" -eq 64 ] || fail "Invalid release digest for $file"
+        else
+            printf '%s\n' "No release digest for $file; using its .sha256 sidecar (weaker integrity check)." >&2
+            curl --proto '=https' -fsSL --retry 3 "$url.sha256" -o "$tmp/$file.sha256"
+            expected=$(awk 'NR==1 {print tolower($1)}' "$tmp/$file.sha256")
+        fi
+        curl --proto '=https' -fsSL --retry 3 "$url" -o "$tmp/$file"
     fi
     if command -v sha256sum >/dev/null 2>&1; then actual=$(sha256sum < "$tmp/$file");
     else actual=$(shasum -a 256 < "$tmp/$file"); fi
