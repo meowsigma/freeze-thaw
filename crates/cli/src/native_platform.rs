@@ -65,12 +65,29 @@ pub fn preview(
 
 pub fn run(verb: Verb, store: &Store, quiet: bool) -> Result<()> {
     let backend = Native;
-    // Prompt only for operations that actually control windows. Do not spawn
-    // applications or write state if macOS has not granted Accessibility.
-    if let Verb::Thaw { ws, .. } = &verb {
+    // Validate the restore source before an asynchronous permission prompt or
+    // any state writes. Read-only preview never prompts.
+    let restore = if let Verb::Thaw { ws, file, path, .. } = &verb {
         anyhow::ensure!(ws.is_empty(), "virtual desktops are not supported (--ws)");
+        let Some(path) = file
+            .clone()
+            .or_else(|| path.clone())
+            .or_else(|| store.source())
+        else {
+            println!("nothing frozen yet");
+            return Ok(());
+        };
+        let snapshot = load::<Snapshot>(&path)
+            .with_context(|| format!("invalid snapshot {}", path.display()))?;
+        if snapshot.windows.is_empty() {
+            println!("snapshot has no windows");
+            return Ok(());
+        }
         backend.prepare_restore()?;
-    }
+        Some(snapshot)
+    } else {
+        None
+    };
     store.initialize()?;
     let now = Local::now();
     let epoch = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs_f64();
@@ -103,14 +120,8 @@ pub fn run(verb: Verb, store: &Store, quiet: bool) -> Result<()> {
                 "autosave skipped".into()
             }
         }
-        Verb::Thaw { file, path, .. } => {
-            let selected = file.or(path).or_else(|| store.source());
-            let Some(path) = selected else {
-                println!("nothing frozen yet");
-                return Ok(());
-            };
-            let s = load::<Snapshot>(&path)
-                .with_context(|| format!("invalid snapshot {}", path.display()))?;
+        Verb::Thaw { .. } => {
+            let s = restore.context("no validated restore snapshot")?;
             let (open, reopened, failures) =
                 backend.execute_thaw(backend.build_thaw_plan(&s.windows)?)?;
             store.put("last-thaw.json", &json!({"at":epoch,"items":[]}))?;

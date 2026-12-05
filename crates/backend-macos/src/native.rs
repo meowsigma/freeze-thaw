@@ -1,4 +1,4 @@
-use super::{browser_root, bundle_path};
+use super::{browser_root, bundle_path, identity, launch};
 use anyhow::{Context, Result, bail, ensure};
 use core_foundation_sys::{
     array::{CFArrayGetCount, CFArrayGetTypeID, CFArrayGetValueAtIndex, CFArrayRef},
@@ -15,7 +15,6 @@ use core_foundation_sys::{
 };
 use freeze_thaw_core::{
     backend::{Backend, Placement},
-    matching::pair,
     model::{Monitor, Window, Workspace},
     thaw::{Decision, DesktopPlan},
 };
@@ -25,7 +24,6 @@ use std::{
     env,
     ffi::CStr,
     path::{Path, PathBuf},
-    process::Command,
     ptr::null,
     thread,
     time::{Duration, Instant},
@@ -78,6 +76,11 @@ unsafe extern "C" {
         attr: CFStringRef,
         value: *mut CFTypeRef,
     ) -> i32;
+    fn AXUIElementIsAttributeSettable(
+        element: CFTypeRef,
+        attr: CFStringRef,
+        settable: *mut u8,
+    ) -> i32;
     fn AXUIElementSetAttributeValue(element: CFTypeRef, attr: CFStringRef, value: CFTypeRef)
     -> i32;
     fn AXValueCreate(kind: u32, value: CFTypeRef) -> CFTypeRef;
@@ -88,9 +91,9 @@ unsafe extern "C" {
 
 // Retain owned CF Create/Copy results and release exactly once; dictionary and
 // array entries are borrowed from their live owners and never released here.
-struct Owned(CFTypeRef);
+pub(super) struct Owned(pub(super) CFTypeRef);
 impl Owned {
-    fn new(ptr: CFTypeRef) -> Option<Self> {
+    pub(super) fn new(ptr: CFTypeRef) -> Option<Self> {
         (!ptr.is_null()).then(|| Self(ptr))
     }
 }
@@ -99,7 +102,7 @@ impl Drop for Owned {
         unsafe { CFRelease(self.0) };
     }
 }
-fn cf_string(name: &str) -> Option<Owned> {
+pub(super) fn cf_string(name: &str) -> Option<Owned> {
     Owned::new(
         unsafe {
             CFStringCreateWithBytes(
@@ -168,9 +171,19 @@ fn ax_bool(element: CFTypeRef, attr: &str) -> bool {
         CFGetTypeID(v.0) == CFBooleanGetTypeID() && CFBooleanGetValue(v.0.cast())
     })
 }
-fn ax_set<T>(element: CFTypeRef, attr: &str, kind: u32, value: &T) -> Result<()> {
+trait AxGeometry: Default {
+    const KIND: u32;
+}
+impl AxGeometry for Point {
+    const KIND: u32 = 1;
+}
+impl AxGeometry for Size {
+    const KIND: u32 = 2;
+}
+
+fn ax_set<T: AxGeometry>(element: CFTypeRef, attr: &str, value: &T) -> Result<()> {
     let attr_cf = cf_string(attr).context("creating Accessibility attribute name")?;
-    let val = Owned::new(unsafe { AXValueCreate(kind, (value as *const T).cast()) })
+    let val = Owned::new(unsafe { AXValueCreate(T::KIND, (value as *const T).cast()) })
         .context("creating Accessibility value")?;
     let code = unsafe { AXUIElementSetAttributeValue(element, attr_cf.0.cast(), val.0) };
     ensure!(
@@ -179,34 +192,72 @@ fn ax_set<T>(element: CFTypeRef, attr: &str, kind: u32, value: &T) -> Result<()>
     );
     Ok(())
 }
-fn ax_value<T: Default>(element: CFTypeRef, name: &str, kind: u32) -> Option<T> {
+fn ax_value<T: AxGeometry>(element: CFTypeRef, name: &str) -> Option<T> {
     let value = ax_attr(element, name)?;
     let mut result = T::default();
     (unsafe {
         CFGetTypeID(value.0) == AXValueGetTypeID()
-            && AXValueGetValue(value.0, kind, (&mut result as *mut T).cast())
+            && AXValueGetValue(value.0, T::KIND, (&mut result as *mut T).cast())
     })
     .then_some(result)
+}
+
+fn ax_text(element: CFTypeRef, attr: &str) -> Option<String> {
+    as_string(ax_attr(element, attr)?.0)
+}
+
+fn ax_matches_rect(ax: CFTypeRef, rect: Rect) -> bool {
+    let (Some(p), Some(s)) = (
+        ax_value::<Point>(ax, "AXPosition"),
+        ax_value::<Size>(ax, "AXSize"),
+    ) else {
+        return false;
+    };
+    let close = |a: f64, b: f64| (a - b).abs() <= 1.0;
+    close(p.x, rect.origin.x)
+        && close(p.y, rect.origin.y)
+        && close(s.width, rect.size.width)
+        && close(s.height, rect.size.height)
+}
+
+fn ax_standard(ax: CFTypeRef) -> bool {
+    ax_text(ax, "AXRole").as_deref() == Some("AXWindow")
+        && ax_text(ax, "AXSubrole").as_deref() == Some("AXStandardWindow")
 }
 
 fn ax_title_for_rect(pid: i32, rect: Rect) -> Option<String> {
     let app = Owned::new(unsafe { AXUIElementCreateApplication(pid) })?;
     let list = ax_attr(app.0, "AXWindows")?;
-    let mut titles = array_values(&list).filter_map(|ax| {
-        let p = ax_value::<Point>(ax, "AXPosition", 1)?;
-        let s = ax_value::<Size>(ax, "AXSize", 2)?;
-        let close = |a: f64, b: f64| (a - b).abs() <= 1.0;
-        if !(close(p.x, rect.origin.x)
-            && close(p.y, rect.origin.y)
-            && close(s.width, rect.size.width)
-            && close(s.height, rect.size.height))
-        {
-            return None;
-        }
-        as_string(ax_attr(ax, "AXTitle")?.0)
-    });
-    let title = titles.next()?;
-    titles.next().is_none().then_some(title)
+    let mut matches = array_values(&list).filter(|&ax| ax_matches_rect(ax, rect));
+    let first = matches.next()?;
+    if matches.next().is_some() || !ax_standard(first) {
+        return None;
+    }
+    ax_text(first, "AXTitle")
+}
+
+fn rect_for(w: &Window) -> Rect {
+    Rect {
+        origin: Point {
+            x: w.at[0].into(),
+            y: w.at[1].into(),
+        },
+        size: Size {
+            width: w.size[0].into(),
+            height: w.size[1].into(),
+        },
+    }
+}
+
+fn require_settable(element: CFTypeRef, attr: &str) -> Result<()> {
+    let name = cf_string(attr).context("creating Accessibility attribute name")?;
+    let mut settable = 0;
+    let result = unsafe { AXUIElementIsAttributeSettable(element, name.0.cast(), &mut settable) };
+    ensure!(
+        result == 0 && settable != 0,
+        "{attr} is not settable (Accessibility error {result})"
+    );
+    Ok(())
 }
 
 fn proc_path(pid: i32) -> Option<String> {
@@ -262,47 +313,43 @@ impl MacOs {
             Path::new(bundle).is_absolute() && Path::new(bundle).is_dir(),
             "app bundle not found"
         );
-        let mut argv = vec![
-            "/usr/bin/open".into(),
-            "-n".into(),
-            "-a".into(),
-            bundle.into(),
-        ];
+        // The first item is the app bundle handed to Launch Services; the rest
+        // are passed through as application arguments, not to /usr/bin/open.
+        let mut argv = vec![bundle.into()];
         let browser = freeze_thaw_desktop::browser_args(w);
-        let args = browser.as_deref().unwrap_or(args);
-        if !args.is_empty() {
-            argv.push("--args".into());
-            argv.extend_from_slice(args);
-        }
+        argv.extend_from_slice(browser.as_deref().unwrap_or(args));
         Ok(argv)
     }
     fn launch_planned(&self, w: &Window, argv: &[String]) -> Result<Option<Window>> {
-        let exe = &w.cmd.as_ref().context("no saved executable")?[0];
-        let prior = self
-            .windows()?
-            .into_iter()
-            .map(|w| w.address)
+        let prior_windows = self.windows()?;
+        let prior = prior_windows
+            .iter()
+            .map(|w| w.address.clone())
             .collect::<HashSet<_>>();
-        let launch = |args: &[String]| -> Result<bool> {
-            Ok(Command::new(&argv[0]).args(args).status()?.success())
-        };
+        let (bundle, args) = argv.split_first().context("missing saved app bundle")?;
+        let pid = launch::application(bundle, args)?;
         ensure!(
-            launch(&argv[1..])? || launch(&argv[2..])?,
-            "open failed for {}",
-            argv[3]
+            prior_windows.iter().all(|w| w.pid != pid),
+            "launch reused an existing process"
         );
         let deadline = Instant::now() + Duration::from_secs(5);
-        let mut key = w.clone();
-        key.address.clear();
-        key.pid = 0;
+        let mut stable = None;
         while Instant::now() < deadline {
-            let candidates = self
-                .windows()?
-                .into_iter()
-                .filter(|new| new.class == exe.as_str() && !prior.contains(&new.address))
-                .collect::<Vec<_>>();
-            if let Some(i) = pair(std::slice::from_ref(&key), &candidates)[0] {
-                return Ok(Some(candidates[i].clone()));
+            let candidate =
+                identity::launch_candidate(w, self.windows()?, pid, &prior, str::to_owned)
+                    .map_err(anyhow::Error::msg)?;
+            if let Some(candidate) = candidate.filter(|w| {
+                ax_title_for_rect(pid as i32, rect_for(w)).as_deref() == Some(w.title.as_str())
+            }) {
+                let (address, since) =
+                    stable.get_or_insert_with(|| (candidate.address.clone(), Instant::now()));
+                if *address != candidate.address {
+                    stable = Some((candidate.address.clone(), Instant::now()));
+                } else if since.elapsed() >= Duration::from_millis(300) {
+                    return Ok(Some(candidate));
+                }
+            } else {
+                stable = None;
             }
             thread::sleep(Duration::from_millis(100));
         }
@@ -326,13 +373,7 @@ impl MacOs {
 
     pub fn build_thaw_plan(&self, saved: &[Window]) -> Result<DesktopPlan> {
         let live = self.windows()?;
-        let mut keys = saved.to_vec();
-        for w in &mut keys {
-            w.pid = 0;
-            w.address.clear();
-        }
-        let matched = pair(&keys, &live);
-        Ok(DesktopPlan::build(saved, live, matched, |w| {
+        Ok(identity::plan(saved, live, str::to_owned, |w| {
             Self::launch_argv(w).map_err(|e| e.to_string())
         }))
     }
@@ -393,12 +434,8 @@ impl MacOs {
             .context("could not open Accessibility application")?;
         let list =
             ax_attr(app.0, "AXWindows").context("could not inspect Accessibility windows")?;
-        let mut matched = array_values(&list).filter(|&ax| {
-            ax_attr(ax, "AXTitle")
-                .and_then(|v| as_string(v.0))
-                .as_deref()
-                == Some(&w.title)
-        });
+        let mut matched =
+            array_values(&list).filter(|&ax| ax_text(ax, "AXTitle").as_deref() == Some(&w.title));
         let element = matched
             .next()
             .context("no Accessibility window with the saved title")?;
@@ -407,39 +444,47 @@ impl MacOs {
             "skipped ambiguous Accessibility window title"
         );
         ensure!(
+            ax_standard(element) && ax_matches_rect(element, rect_for(w)),
+            "skipped nonstandard window or geometry changed before placement"
+        );
+        ensure!(
             !ax_bool(element, "AXMinimized") && !ax_bool(element, "AXFullScreen"),
             "skipped minimized or fullscreen window"
         );
         ensure!(size.into_iter().all(|side| side > 0), "invalid window size");
+        require_settable(element, "AXSize")?;
         if let Some([x, y]) = pos {
+            require_settable(element, "AXPosition")?;
             ax_set(
                 element,
                 "AXPosition",
-                1,
                 &Point {
                     x: x.into(),
                     y: y.into(),
                 },
             )?;
         }
-        ax_set(
+        let resize = ax_set(
             element,
             "AXSize",
-            2,
             &Size {
                 width: size[0].into(),
                 height: size[1].into(),
             },
-        )
+        );
+        if pos.is_some() {
+            resize.context("position changed, but resize failed")
+        } else {
+            resize
+        }
     }
 }
 
 impl Backend for MacOs {
     fn windows(&self) -> Result<Vec<Window>> {
         // On-screen only (current Space); exclude the desktop background.
-        let Some(list) = Owned::new(unsafe { CGWindowListCopyWindowInfo(1 | 16, 0) }.cast()) else {
-            return Ok(Vec::new());
-        };
+        let list = Owned::new(unsafe { CGWindowListCopyWindowInfo(1 | 16, 0) }.cast())
+            .context("macOS window enumeration unavailable; run in a graphical login session")?;
         let displays = displays()?;
         let mut apps = HashMap::new();
         let trusted = unsafe { AXIsProcessTrusted() };
@@ -464,16 +509,12 @@ impl Backend for MacOs {
                 {
                     return None;
                 }
-                let title = as_string(get(unsafe { kCGWindowName }))
-                    .filter(|value| !value.is_empty())
-                    .or_else(|| {
-                        if trusted {
-                            ax_title_for_rect(pid, rect)
-                        } else {
-                            None
-                        }
-                    })
-                    .unwrap_or_default();
+                let title = if trusted {
+                    ax_title_for_rect(pid, rect)
+                } else {
+                    as_string(get(unsafe { kCGWindowName }))
+                }
+                .unwrap_or_default();
                 let monitor = displays
                     .iter()
                     .enumerate()

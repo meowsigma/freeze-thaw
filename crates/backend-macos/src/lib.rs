@@ -41,3 +41,9 @@ mod tests {
         assert_eq!(bundle_path("/usr/bin/zsh"), None);
     }
 }
+// Share the conservative native matching policy without using the tiler matcher.
+#[cfg(target_os = "macos")]
+#[path = "../../backend-windows/src/identity.rs"]
+mod identity;
+#[cfg(target_os = "macos")]
+mod launch;

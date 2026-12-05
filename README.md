@@ -1,58 +1,103 @@
 # Freeze & Thaw
 
-Freeze saves the windows you have open, their workspaces and monitors, and their geometry. Thaw reopens windows that are missing and tries to put them back where they were. A window already open on another workspace is not moved back or relaunched. This is not process hibernation: sessions resume only when the app supports it.
+Freeze records open windows and their geometry. Thaw reopens missing windows and tries to restore their placement. On Hyprland, a window already open on another workspace is not moved back or relaunched. On Windows and macOS, an exact match can be repositioned on the current desktop or Space. This is not process hibernation: sessions resume only when the app supports it.
 
 | Platform | Support |
 | --- | --- |
-| Linux, Hyprland 0.56+ with Lua and dwindle | Working; tested on Hyprland 0.56.2. |
-| Other Linux compositors and layouts | Planned. |
-| Windows 10 (1703+) / 11 | Basic Win32 capture, launch, placement, status and autosave; CI-built. No virtual desktops. Surface Pro desktop test pending. |
-| macOS | Working native capture, launch and Accessibility placement; CI-built, not yet tested on real hardware. Current Space only. |
+| Linux, Hyprland 0.56+ with Lua and dwindle | Tested on Hyprland 0.56.2; Static musl builds for x86_64 and arm64 do not require a host libc. |
+| Other Linux compositors and layouts | Not supported. |
+| Windows 10 (1703+) / 11 | Win32 backend built and CI-tested; desktop restore not yet tested on real hardware. x64 binaries only; Windows 11 ARM64 requires x64 emulation. Current desktop only. |
+| macOS | Intel and Apple Silicon builds and installer smoke tests in CI (macOS 15 Intel, macOS 26 ARM); desktop restore not yet tested on real hardware. Current Space only. |
 
 ## Install
 
-**Linux or macOS:**
+### Linux and macOS
+
+Replace `vX.Y.Z` in **both** places with the [release tag](https://github.com/meowsigma/freeze-thaw/releases) you want. Download and inspect the installer before you run it:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/meowsigma/freeze-thaw/main/install.sh | sh
+curl -fsSLo install.sh https://raw.githubusercontent.com/meowsigma/freeze-thaw/vX.Y.Z/install.sh
+# Review install.sh before running it.
+sh ./install.sh --version vX.Y.Z
+export PATH="$HOME/.local/bin:$PATH"
 ```
 
-The script checks the release SHA-256 and installs to `~/.local/bin` (put it on `PATH` if needed). It creates the `window-layout` symlink unless that name is already taken. Linux GNU binaries target the glibc baseline of Ubuntu 24.04; they do not require a Rust toolchain. On Linux, add `--systemd` to install and enable the optional user units; this requires an active user manager and a desktop that starts `graphical-session.target`. Pin or uninstall with `| sh -s -- --version v0.1.0` or `| sh -s -- --uninstall` in place of `| sh`. On macOS, `curl` downloads do not get a browser quarantine attribute. Release executables are ad-hoc signed with a fixed identifier; macOS may ask you to reauthorize on upgrade. See [macOS testing and permissions](docs/testing-macos.md).
+The version flag alone pins assets, not the installer source. For a stricter source pin, use the independently verified **commit SHA** behind the release tag in the raw URL and keep the version flag set to the tag. Omitting the flag (and unsetting `FREEZE_THAW_VERSION`) intentionally tracks the latest release. The installer shipped after v0.1.0 compares each remote payload against the SHA-256 in GitHub’s tagged-release API metadata. `jq` is optional. If GitHub provides no digest, the script warns and falls back to the release’s weaker `.sha256` sidecar; v0.1.0 used `.sha256` sidecars. Both checks detect mismatched bytes, not compromise of the publisher. See provenance verification below.
 
-**Windows (PowerShell):**
+The installer writes to `~/.local/bin` without `sudo`. Add the `export` line to your shell startup file if needed. The optional `window-layout` compatibility symlink can shadow an older implementation elsewhere on `PATH`; it does not overwrite an existing file in the install directory. The static Linux builds can run on glibc- and musl-based distributions, subject to the Hyprland requirements and optional helpers below. The older `v0.1.0` tag still ships GNU binaries that require glibc 2.39+. On Apple Silicon, a translated shell still selects the native arm64 asset.
+
+On Linux, `sh ./install.sh --version vX.Y.Z --systemd` installs the optional user units. It requires an active user manager and a desktop session that starts `graphical-session.target`. `sh ./install.sh --uninstall` removes managed files and leaves snapshots and your shell startup files alone.
+
+### Windows
+
+In a normal, non-admin session, use current **PowerShell 7** (`pwsh`) with HTTPS/TLS 1.2 or newer:
 
 ```powershell
-irm https://raw.githubusercontent.com/meowsigma/freeze-thaw/main/install.ps1 | iex
+Invoke-WebRequest https://raw.githubusercontent.com/meowsigma/freeze-thaw/v0.1.0/install.ps1 -OutFile install.ps1
+# Review install.ps1 before running it.
+.\install.ps1 -Version v0.1.0
 ```
 
-The script checks the SHA-256, installs into `%LOCALAPPDATA%\Programs\freeze-thaw`, and adds that directory to your user `PATH`. For a pinned release, set `$env:FREEZE_THAW_VERSION = 'v0.1.0'` before running the one-liner. Download a copy and run `./install.ps1 -Version v0.1.0`, `./install.ps1 -Autosave`, or `./install.ps1 -Uninstall` for explicit options. The optional scheduled task requires an interactive user session. See [Windows testing](docs/testing-windows.md).
+Pin both references as above. The script is not Authenticode-signed; if your execution policy blocks it, follow your organization’s approved installation route rather than bypassing policy. The script installs in `%LOCALAPPDATA%\Programs\freeze-thaw` and adds the directory to your user `PATH`. If existing apps don’t pick up the change, sign out and back in. `-Autosave` registers an interactive-only task. `.\install.ps1 -Uninstall` removes managed files, PATH entry and task without removing snapshots. See [Windows testing](docs/testing-windows.md).
 
-From a checkout, with a current stable Rust toolchain:
+### Verify release provenance
+
+For releases built by the attesting workflow, download the asset without running it, then verify its signature against the repository, release workflow and tag with `gh`. For example, on Linux x64 (replace `vX.Y.Z` with the published attested tag):
 
 ```sh
-cargo install --locked --path crates/cli
+tag=vX.Y.Z
+asset=freeze-thaw-x86_64-unknown-linux-musl
+curl -fsSLo "$asset" "https://github.com/meowsigma/freeze-thaw/releases/download/$tag/$asset"
+gh attestation verify "$asset" --repo meowsigma/freeze-thaw \
+  --signer-workflow meowsigma/freeze-thaw/.github/workflows/release.yml \
+  --source-ref "refs/tags/$tag" --deny-self-hosted-runners
 ```
 
-Hyprland access is via its Unix socket, not a `hyprctl` subprocess. The process must run as the logged-in desktop user. Install `foot` for foot relaunch, `bash` for saved shell commands, `sqlite3` for read-only Hermes session lookup, and `notify-send` for desktop notices and the login action. An unset `HYPRLAND_INSTANCE_SIGNATURE` selects the newest socket in the runtime directory; set it explicitly if you run multiple compositors.
+Verify each payload you intend to install. To install those exact bytes, put them and their release `.sha256` files in a local directory and use `sh ./install.sh --asset-dir /path/to/verified-assets` (Windows: `.\install.ps1 -AssetDir C:\path\to\verified-assets`). Do not expect old releases such as v0.1.0 to have attestations. Attestations bind assets to a build, not the raw bootstrap script to the browser download. To build from a reviewed checkout with stable Rust: `cargo install --locked --path crates/cli`.
 
-## Usage
+### macOS Accessibility
+
+The first actual `thaw` of a non-empty snapshot requests Accessibility permission. If it isn’t granted, the command exits non-zero without reopening or moving windows. In **System Settings → Privacy & Security → Accessibility**, enable the **terminal or app that runs `freeze-thaw`** (for example Terminal or iTerm2), then retry `freeze-thaw thaw`. Restart that app if macOS still reports permission denied. `status`, `freeze`, and `thaw --dry-run` don’t prompt, but window titles can be missing without access.
+
+CI checks the ad-hoc code signature and stable identifier `com.meowsigma.freeze-thaw` on each macOS build. Ad-hoc signing is not notarization or a certificate-backed identity: macOS may ask for permission again after an upgrade. Grant persistence still needs testing on a Mac. See [macOS testing](docs/testing-macos.md).
+
+## Quick start (all supported platforms)
+
+**Only restore snapshots you trust.** `thaw` can execute commands or arguments recorded in the snapshot. Snapshots and previews can contain private titles, paths, URLs, or session information; don’t post them publicly.
 
 ```sh
-freeze-thaw freeze --name 'Friday desk'
-freeze-thaw thaw --ws 2,3
+freeze-thaw --version
+freeze-thaw freeze --name demo
+freeze-thaw thaw --dry-run
+freeze-thaw thaw
+```
+
+`thaw --dry-run` previews without moving or launching windows. Add `--json` to `--dry-run` for structured preview output. `show` (also the default when no command is given) prints a human-readable snapshot summary; `status` emits structured status about the current session and saved state. Run `freeze-thaw thaw --help` for restore flags.
+
+`thaw` reads the selected snapshot, or falls back to the newest freeze, then the newest autosave. `use` changes the selection without touching windows; `name` edits the snapshot name. Both require an existing JSON file directly in the active state’s `freezes/` or `autosaves/` directory. For example (substitute the actual filename):
+
+```sh
+state="${XDG_STATE_HOME:-$HOME/.local/state}/window-layout"
+freeze-thaw use "$state/freezes/20261204-153500.json"
+freeze-thaw name "$state/freezes/20261204-153500.json" 'Friday desk'
 freeze-thaw thaw --file /path/to/trusted-snapshot.json
-freeze-thaw use /path/to/saved-snapshot.json
-freeze-thaw name /path/to/saved-snapshot.json 'New name'
-freeze-thaw undo
-freeze-thaw status
 ```
 
-- Windows and macOS use the same snapshot format but do not implement Hyprland workspace filters, tiling, login notifications or cross-platform app migration. Their Chromium capture reads session journals for supported browsers and matches by active title; unambiguous matches only. Native thaw reopens supported tab URLs in order, but not necessarily the selected tab. macOS `thaw` requires Accessibility; `status` and `freeze` can read WindowServer information without it, though titles may be unavailable. Windows uses `%LOCALAPPDATA%\window-layout` by default.
-- On Hyprland, `freeze` without `--ws` captures all normal workspaces; `freeze --ws 7` captures only workspace 7. `show` (also the default) prints the chosen snapshot; `seen` clears the pending login indicator.
-- `use` changes what thaw reads without touching windows. By default thaw chooses the newest freeze, then the newest autosave. `undo` removes the last freeze or reverses a selection; it **does not** undo a thaw.
-- `autosave` expects to be called every two minutes (sample user units under `examples/systemd/`). It refreshes one snapshot per ten minutes, keeps the recent hour, then one per hour for six hours and one per day for five days. It keeps a selected autosave and skips abrupt drops in window count and the five minutes after thaw. Review the example units before copying them and adjust the binary path to your install.
-- `login` offers an actionable thaw notification if windows are missing. Start it in your desktop session after the notification service is ready. `--quiet` suppresses informational notifications but not the login offer.
-- Only restore snapshots you trust: `thaw` intentionally executes saved program arguments and shell commands. Snapshots may contain titles, commands, working directories, and agent session IDs. Don't publish them.
+On Windows the default root is `%LOCALAPPDATA%\window-layout`; for example, use `"$env:LOCALAPPDATA\window-layout\freezes\20261204-153500.json"` in PowerShell. `thaw --file` (or a positional snapshot path) uses that file for a single restore without changing the selection. `undo` reverses the last freeze or selection; it **does not** undo a thaw.
+
+Native thaw can reposition matching windows on the current desktop or Space but does not restore virtual desktop assignments or tiling. A different title is not a match, and duplicate identities are skipped. Native Chromium capture uses read-only session journals; only unambiguous title matches yield tab lists. Thaw opens supported URLs in order but may not restore the selected tab or identify a window after process handoff. Windows skips hosted packaged-app frames and cannot reconstruct a minimized window’s next maximized state reliably.
+
+### Hyprland workspace example
+
+```sh
+freeze-thaw freeze --name 'Friday desk' --ws 2,3
+freeze-thaw thaw --ws 2,3 --dry-run
+freeze-thaw thaw --ws 2,3
+```
+
+`--ws` takes positive comma-separated workspace IDs and is Hyprland-only. Without `--ws`, freeze captures all normal workspaces. The binary uses the Hyprland socket as the logged-in user; set `HYPRLAND_INSTANCE_SIGNATURE` explicitly if you run multiple compositors. Optional helpers: `foot` for foot relaunch, `bash` for saved shell commands, `sqlite3` for read-only Hermes session lookup, and `notify-send` for notices and `login`.
+
+`login` offers an actionable thaw notification if windows are missing; `seen` clears its pending indicator. `--quiet` suppresses informational notices, not the login offer. `autosave` expects to run every two minutes; it refreshes one snapshot per ten minutes, keeps the recent hour, then one per hour for six hours and one per day for five days. It retains a selected autosave and skips abrupt drops in window count and the five minutes after thaw. Review the example units and binary path before enabling them.
 
 ### Compatibility and testing without touching existing state
 
