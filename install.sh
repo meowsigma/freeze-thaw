@@ -22,14 +22,20 @@ main() {
     alias=$bin/window-layout
     marker=$bin/.freeze-thaw-installed
     units=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user
-    repo=https://github.com/meowsigma/freeze-thaw
+    repo=meowsigma/freeze-thaw
     os=$(uname -s)
     if [ "$mode" = uninstall ]; then
         if [ "$os" = Linux ] && [ -f "$units/.freeze-thaw-installed" ]; then
-            systemctl --user disable --now freeze-thaw-autosave.timer
-            systemctl --user disable freeze-thaw-login.service
+            if systemctl --user show-environment >/dev/null 2>&1; then
+                systemctl --user disable --now freeze-thaw-autosave.timer || fail 'Could not stop the managed timer; retry uninstall'
+                systemctl --user disable freeze-thaw-login.service || fail 'Could not disable the managed login service; retry uninstall'
+            else
+                printf '%s\n' 'User service manager unavailable; removing managed unit files. Reload your user manager at next login.' >&2
+                systemctl --user --no-reload disable freeze-thaw-autosave.timer freeze-thaw-login.service ||
+                    fail 'Could not disable managed services offline; retry uninstall in a graphical session'
+            fi
             rm -f "$units/.freeze-thaw-installed" "$units/freeze-thaw-autosave.service" "$units/freeze-thaw-autosave.timer" "$units/freeze-thaw-login.service"
-            systemctl --user daemon-reload
+            if systemctl --user show-environment >/dev/null 2>&1; then systemctl --user daemon-reload; fi
         fi
         if [ -f "$marker" ]; then
             if [ -L "$alias" ] && [ "$(readlink "$alias")" = freeze-thaw ]; then rm "$alias"; fi
@@ -38,10 +44,26 @@ main() {
         printf '%s\n' 'Uninstalled managed files; snapshots were kept.'
         return
     fi
-    case $version in latest) base=$repo/releases/latest/download ;; v*) base=$repo/releases/download/$version ;; *) fail 'Use a tag starting with v, or latest' ;; esac
+    case $version in
+        latest) release=latest ;;
+        v?*) release=tags/$version ;;
+        *) fail 'Use a tag starting with v, or latest' ;;
+    esac
     case $version in *[!a-zA-Z0-9._-]*) fail 'Invalid release tag' ;; esac
-    case $os in Linux) suffix=unknown-linux-gnu ;; Darwin) suffix=apple-darwin ;; *) fail "Unsupported OS: $os" ;; esac
-    case $(uname -m) in x86_64|amd64) arch=x86_64 ;; arm64|aarch64) arch=aarch64 ;; *) fail 'Unsupported CPU architecture' ;; esac
+    case $os in
+        Linux)
+            suffix=unknown-linux-gnu
+            libc=$(getconf GNU_LIBC_VERSION 2>/dev/null || :)
+            if ! printf '%s\n' "$libc" | awk '$1 == "glibc" {split($2, v, "."); ok = v[1] > 2 || (v[1] == 2 && v[2] >= 39)} END {exit !ok}'; then
+                fail 'Linux release binaries require GNU libc 2.39 or newer (musl is not supported)'
+            fi
+            ;;
+        Darwin) suffix=apple-darwin ;;
+        *) fail "Unsupported OS: $os" ;;
+    esac
+    machine=$(uname -m)
+    if [ "$os" = Darwin ] && [ "$(sysctl -n sysctl.proc_translated 2>/dev/null || :)" = 1 ]; then machine=arm64; fi
+    case $machine in x86_64|amd64) arch=x86_64 ;; arm64|aarch64) arch=aarch64 ;; *) fail 'Unsupported CPU architecture' ;; esac
     asset=freeze-thaw-$arch-$suffix
     if [ "$systemd" = yes ]; then
         [ "$os" = Linux ] || fail '--systemd is Linux-only'
@@ -58,24 +80,17 @@ main() {
     tmp=$(mktemp -d "$bin/.freeze-thaw.XXXXXX")
     trap 'rm -rf "$tmp"' EXIT
     trap 'exit 1' HUP INT TERM
-    for file in "$asset" "$asset.sha256"; do
-        if [ -n "$asset_dir" ]; then cp "$asset_dir/$file" "$tmp/$file";
-        else curl -fsSL --retry 3 "$base/$file" -o "$tmp/$file";
-        fi
-    done
-    expected=$(awk 'NR==1 {print tolower($1)}' "$tmp/$asset.sha256")
-    if command -v sha256sum >/dev/null 2>&1; then actual=$(sha256sum < "$tmp/$asset");
-    else actual=$(shasum -a 256 < "$tmp/$asset"); fi
-    [ "$expected" = "${actual%% *}" ] || fail 'SHA-256 mismatch; not installing'
+    if [ -z "$asset_dir" ]; then
+        command -v jq >/dev/null 2>&1 || fail 'Remote installation requires jq; install it or use --asset-dir with verified local assets'
+        curl --proto '=https' -fsSL --retry 3 "https://api.github.com/repos/$repo/releases/$release" -o "$tmp/release.json"
+        tag=$(jq -er '.tag_name | strings' "$tmp/release.json") || fail 'Release metadata has no tag'
+        case $tag in v?*) ;; *) fail 'Invalid tag in release metadata' ;; esac
+        case $tag in *[!a-zA-Z0-9._-]*) fail 'Invalid tag in release metadata' ;; esac
+        [ "$version" = latest ] || [ "$version" = "$tag" ] || fail 'Release metadata did not match the requested tag'
+    fi
+    stage "$asset"
     if [ "$systemd" = yes ]; then
-        for unit in freeze-thaw-autosave.service freeze-thaw-autosave.timer freeze-thaw-login.service; do
-            if [ -n "$asset_dir" ]; then cp "$asset_dir/$unit" "$tmp/$unit";
-            else curl -fsSL --retry 3 "$base/$unit" -o "$tmp/$unit";
-            fi
-            expected=$(if [ -n "$asset_dir" ]; then cat "$asset_dir/$unit.sha256"; else curl -fsSL --retry 3 "$base/$unit.sha256"; fi)
-            actual=$(sha256sum < "$tmp/$unit")
-            [ "${expected%% *}" = "${actual%% *}" ] || fail "SHA-256 mismatch for $unit"
-        done
+        for unit in freeze-thaw-autosave.service freeze-thaw-autosave.timer freeze-thaw-login.service; do stage "$unit"; done
     fi
     chmod 755 "$tmp/$asset"
     mv -f "$tmp/$asset" "$exe"
@@ -95,6 +110,22 @@ main() {
         systemctl --user enable --now freeze-thaw-autosave.timer
     fi
     printf 'Installed %s; add %s to PATH if needed.\n' "$exe" "$bin"
+}
+stage() {
+    file=$1
+    if [ -n "$asset_dir" ]; then
+        cp "$asset_dir/$file" "$tmp/$file"
+        expected=$(awk 'NR==1 {print tolower($1)}' "$asset_dir/$file.sha256")
+    else
+        expected=$(jq -er --arg name "$file" '[.assets[] | select(.name == $name)]
+            | select(length == 1) | .[0].digest | strings | select(test("^sha256:[0-9a-f]{64}$"))' "$tmp/release.json") ||
+            fail "No unique SHA-256 in tagged release metadata for $file"
+        expected=${expected#sha256:}
+        curl --proto '=https' -fsSL --retry 3 "https://github.com/$repo/releases/download/$tag/$file" -o "$tmp/$file"
+    fi
+    if command -v sha256sum >/dev/null 2>&1; then actual=$(sha256sum < "$tmp/$file");
+    else actual=$(shasum -a 256 < "$tmp/$file"); fi
+    [ "$expected" = "${actual%% *}" ] || fail "SHA-256 mismatch; not installing $file"
 }
 fail() { printf '%s\n' "$*" >&2; exit 1; }
 main "$@"

@@ -1,9 +1,12 @@
 name: Release artifacts
 on: workflow_call
-permissions:
-  contents: read
+permissions: {}
+env:
+  RUSTUP_TOOLCHAIN: "1.99.1"
 jobs:
   build:
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -16,10 +19,12 @@ jobs:
     name: ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
         with:
-          targets: ${{ matrix.target }}
+          persist-credentials: false
+      - name: Install pinned Rust and target
+        shell: bash
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target '${{ matrix.target }}'
       - name: Build release binary
         run: cargo build --locked --release -p freeze-thaw --target ${{ matrix.target }}
       - name: Stage and hash assets (Unix)
@@ -42,7 +47,7 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: ./tests/install-windows.ps1 -AssetDir (Join-Path $PWD 'assets')
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: release-${{ matrix.target }}
           path: assets/*

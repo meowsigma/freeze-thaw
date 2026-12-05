@@ -2,25 +2,69 @@ name: Release
 on:
   push:
     tags: ['v*']
-permissions:
-  contents: read
+permissions: {}
 jobs:
   build:
-    uses: ./.github/workflows/artifacts.yml
-  publish:
-    needs: build
-    runs-on: ubuntu-latest
     permissions:
-      contents: write
+      contents: read
+    uses: ./.github/workflows/artifacts.yml
+  attest:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: release-*
           path: assets
           merge-multiple: true
-      - name: Publish to GitHub Releases
+      - name: Validate exact release manifest and staged hashes
+        working-directory: assets
+        run: |
+          set -euo pipefail
+          payloads=(
+            freeze-thaw-aarch64-apple-darwin
+            freeze-thaw-aarch64-unknown-linux-gnu
+            freeze-thaw-x86_64-apple-darwin
+            freeze-thaw-x86_64-pc-windows-msvc.exe
+            freeze-thaw-x86_64-unknown-linux-gnu
+            freeze-thaw-autosave.service
+            freeze-thaw-autosave.timer
+            freeze-thaw-login.service
+          )
+          diff -u <(printf '%s\n' "${payloads[@]}" "${payloads[@]/%/.sha256}" | sort) \
+            <(find . -mindepth 1 -maxdepth 1 -printf '%f\n' | sort)
+          for f in "${payloads[@]}"; do
+            [[ -f "$f" && ! -L "$f" && -f "$f.sha256" && ! -L "$f.sha256" ]]
+            read -r hash filename < "$f.sha256"
+            [[ "$hash" =~ ^[[:xdigit:]]{64}$ && "$filename" == "$f" ]]
+            printf '%s  %s\n' "$hash" "$f" | sha256sum --check --strict
+          done
+      - uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3.0.0
+        with:
+          subject-path: assets/*
+  publish:
+    needs: attest
+    if: github.ref_type == 'tag' && github.ref_protected
+    environment: release
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: release-*
+          path: assets
+          merge-multiple: true
+      - name: Publish attested assets to the protected GitHub tag
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          GH_NO_UPDATE_NOTIFIER: '1'
           TAG: ${{ github.ref_name }}
-        run: gh release create "$TAG" --verify-tag --generate-notes assets/*
+        run: |
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][a-zA-Z0-9.-]+)?$ ]]
+          gh release create "$TAG" --verify-tag --generate-notes assets/*
