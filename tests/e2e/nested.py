@@ -431,6 +431,48 @@ def overflow():
         reap(loc)
 
 
+def warm_race():
+    loc=root/'warm-race'; loc.mkdir()
+    d=dict(env,XDG_STATE_HOME=str(loc/'state'))
+    data=loc/'state/window-layout'
+    app='wl-warm-race'
+    marker=loc/'started'
+    def argv(title, app_id):
+        return ['foot', '--app-id='+app_id, '--title='+title, 'sh', '-c', f'sleep 600; : {loc}/{title}']
+    launcher=loc/'launch'
+    launcher.write_text('#!/bin/sh\n: > '+shlex.quote(str(marker))+'\nsleep 2\nexec '+shlex.join(argv('warm-wanted',app))+'\n')
+    launcher.chmod(0o700)
+    job=None
+    try:
+        show_workspace(2,output_names[2])
+        keep=proc(argv('warm-retained','foot'),d,loc/'apps.log')
+        wanted=proc(argv('warm-wanted',app),d,loc/'apps.log')
+        wait(lambda:all(any(c['pid']==pid and c['workspace']['id']==2 for c in rows()) for pid in (keep.pid,wanted.pid)))
+        call([str(script),'freeze','--quiet'],d)
+        freeze,=(data/'freezes').glob('*.json')
+        snap=readj(freeze)
+        next(w for w in snap['windows'] if w['class']==app)['cmd']=[str(launcher)]
+        freeze.write_text(json.dumps(snap))
+        stop_child(wanted,str(loc)); wait(lambda:len(rows())==1)
+        guard(d)
+        job=proc([str(script),'--state-dir',str(data),'thaw','--ws','2'],d,loc/'thaw.log')
+        wait(marker.is_file)
+        unrelated=proc(argv('warm-unrelated',app),d,loc/'apps.log')
+        seen=wait(lambda:next((c for c in rows() if c['pid']==unrelated.pid),None))
+        assert seen['workspace']['id']==6,seen
+        assert job.wait(timeout=30)==0,(loc/'thaw.log').read_text()
+        actual={c['title']:c['workspace']['id'] for c in rows()}
+        assert actual=={'warm-unrelated':6,'warm-wanted':2,'warm-retained':2},actual
+        assert not readj(data/'last-thaw.json')['strays']
+        print('warm race: moved only the spawned window; unrelated arrival remained on ws6',flush=True)
+    finally:
+        try:
+            if job is not None:
+                stop_child(job,str(loc))
+        finally:
+            reap(loc)
+
+
 def sample_thaw(argv, env, loc, snapshot, retained, label):
     guard(env)
     assert retained, 'fixture must have at least one already-correct tile'
@@ -577,12 +619,13 @@ try:
     west=proc([str(w/'bin/weston'),'--no-config','--backend=headless','--renderer=gl','--fake-seat',f'--shell={w}/lib/weston/kiosk-shell.so','--width=1920','--height=1080',f'--socket={socket}'],we,root/'weston.log')
     wait(lambda:(rt/socket).is_socket());boot('initial')
     cases=[(a,i) for i in range(1,4) for a in ['on','off']]+[('legacy',1)]
-    if sys.argv[1:] and sys.argv[1] in ('parity','late','cap','ws5','compat','overflow'):
+    if sys.argv[1:] and sys.argv[1] in ('parity','late','cap','ws5','compat','overflow','warm-race'):
         for index,mode in enumerate(sys.argv[1:]):
             if index: end_hypr(); boot('reset-'+mode)
             if mode=='ws5': ws5_scenarios()
             elif mode=='compat': compatibility()
             elif mode=='overflow': overflow()
+            elif mode=='warm-race': warm_race()
             else: feature(mode)
             assert not rows(),rows()
         cases=[]
