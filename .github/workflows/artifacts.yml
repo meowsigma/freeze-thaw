@@ -62,7 +62,8 @@ jobs:
           $exe = 'freeze-thaw-${{ matrix.target }}.exe'
           Copy-Item 'target/${{ matrix.target }}/release/freeze-thaw.exe' "assets/$exe"
           $hash = (Get-FileHash "assets/$exe" -Algorithm SHA256).Hash.ToLowerInvariant()
-          Set-Content -Encoding ascii "assets/$exe.sha256" "$hash  $exe"
+          # LF only: Set-Content would write CRLF, and the release manifest check reads the filename field exactly.
+          [IO.File]::WriteAllText("$PWD/assets/$exe.sha256", "$hash  $exe`n", [Text.Encoding]::ASCII)
       - name: Test installer using local release assets (Unix)
         if: runner.os != 'Windows'
         shell: bash
