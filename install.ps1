@@ -57,7 +57,7 @@ param(
             Write-Host 'Uninstalled managed files; snapshots were kept.'
             return
         }
-        if ($FreezeThawVersion -cnotmatch '^(latest|v[0-9A-Za-z._-]+)$') { throw 'Use a release tag starting with v, or latest' }
+        if ($FreezeThawVersion -cnotmatch '^(latest|v[0-9A-Za-z._-]+)\z') { throw 'Use a release tag starting with v, or latest' }
         $arch = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
         if ($arch -notin @('AMD64', 'ARM64') -or ($arch -eq 'ARM64' -and [Environment]::OSVersion.Version.Build -lt 22000)) {
             throw 'The release requires x64 Windows or Windows 11 on ARM with x64 emulation'
@@ -73,6 +73,26 @@ param(
         $asset = 'freeze-thaw-x86_64-pc-windows-msvc.exe'
         $repo = 'meowsigma/freeze-thaw'
         $release = if ($FreezeThawVersion -ceq 'latest') { 'latest' } else { "tags/$FreezeThawVersion" }
+        function Get-LatestReleaseTag {
+            # Read the GitHub redirect without following it or sending credentials.
+            $handler = [Net.Http.HttpClientHandler]::new()
+            $handler.AllowAutoRedirect = $false
+            $client = [Net.Http.HttpClient]::new($handler)
+            $client.Timeout = [TimeSpan]::FromSeconds(15)
+            $request = [Net.Http.HttpRequestMessage]::new([Net.Http.HttpMethod]::Head, "https://github.com/$repo/releases/latest")
+            try {
+                $response = $client.SendAsync($request).GetAwaiter().GetResult()
+                try {
+                    $prefix = "https://github.com/$repo/releases/tag/"
+                    $location = [string]$response.Headers.Location
+                    if ([int]$response.StatusCode -notin @(301, 302, 303, 307, 308) -or
+                        !$location.StartsWith($prefix, [StringComparison]::Ordinal)) {
+                        throw 'Could not resolve the latest release without the GitHub API'
+                    }
+                    $location.Substring($prefix.Length)
+                } finally { $response.Dispose() }
+            } finally { $request.Dispose(); $client.Dispose() }
+        }
         New-Item -ItemType Directory -Force -Path $dir | Out-Null
         $tmp = Join-Path $dir ('.download-' + [Guid]::NewGuid())
         New-Item -ItemType Directory -Path $tmp | Out-Null
@@ -82,17 +102,44 @@ param(
                 Copy-Item -LiteralPath (Join-Path $FreezeThawAssetDir $asset) -Destination $staged
                 $expected = (Get-Content -LiteralPath (Join-Path $FreezeThawAssetDir "$asset.sha256") -Raw).Trim() -split '\s+' | Select-Object -First 1
             } else {
-                $metadata = Invoke-RestMethod -Uri "https://api.github.com/repos/$repo/releases/$release" -Headers @{ 'User-Agent' = 'freeze-thaw-installer' }
-                $tag = $metadata.tag_name
-                if ($tag -cnotmatch '^v[0-9A-Za-z._-]+$' -or ($FreezeThawVersion -cne 'latest' -and $tag -cne $FreezeThawVersion)) {
+                $headers = @{ 'User-Agent' = 'freeze-thaw-installer' }
+                $api = 'https://api.github.com'
+                if ($env:FREEZE_THAW_TEST_API_UNREACHABLE -ceq '1') {
+                    # Test-only host; never send credentials here.
+                    $api = 'https://freeze-thaw-api.invalid'
+                } else {
+                    $token = if ($env:GITHUB_TOKEN) { $env:GITHUB_TOKEN } else { $env:GH_TOKEN }
+                    if ($token) { $headers.Authorization = "Bearer $token" }
+                }
+                $apiAvailable = $false
+                try {
+                    $metadata = Invoke-RestMethod -Uri "$api/repos/$repo/releases/$release" -Headers $headers `
+                        -MaximumRedirection 0 -TimeoutSec 15 -Verbose:$false -Debug:$false
+                    $apiAvailable = $true
+                } catch {
+                    # No dump of the request or headers; a public sidecar is still available.
+                    $metadata = $null
+                }
+                $tag = if ($apiAvailable) { $metadata.tag_name }
+                       elseif ($FreezeThawVersion -ceq 'latest') { Get-LatestReleaseTag }
+                       else { $FreezeThawVersion }
+                if ($tag -cnotmatch '^v[0-9A-Za-z._-]+\z' -or ($FreezeThawVersion -cne 'latest' -and $tag -cne $FreezeThawVersion)) {
                     throw 'Release metadata did not match the requested tag'
                 }
                 $matches = @($metadata.assets | Where-Object { $_.name -ceq $asset })
-                if ($matches.Count -ne 1 -or $matches[0].digest -cnotmatch '^sha256:[0-9a-f]{64}$') {
-                    throw "No unique SHA-256 in tagged release metadata for $asset"
+                if ($matches.Count -gt 1) { throw "Duplicate tagged release asset: $asset" }
+                $digest = if ($matches.Count -eq 1) { $matches[0].digest }
+                $url = "https://github.com/$repo/releases/download/$tag/$asset"
+                if ($null -ne $digest -and $digest -cne '') {
+                    if ($digest -cnotmatch '^sha256:[0-9a-f]{64}\z') { throw "Invalid release digest for $asset" }
+                    $expected = $digest.Substring(7)
+                } else {
+                    Write-Warning "GitHub API digest unavailable for $asset; using its .sha256 sidecar (weaker integrity check)."
+                    $checksum = Join-Path $tmp "$asset.sha256"
+                    Invoke-WebRequest -Uri "$url.sha256" -OutFile $checksum
+                    $expected = (Get-Content -LiteralPath $checksum -Raw).Trim() -split '\s+' | Select-Object -First 1
                 }
-                $expected = $matches[0].digest.Substring(7)
-                Invoke-WebRequest -Uri "https://github.com/$repo/releases/download/$tag/$asset" -OutFile $staged
+                Invoke-WebRequest -Uri $url -OutFile $staged
             }
             $actual = (Get-FileHash -LiteralPath $staged -Algorithm SHA256).Hash
             if ($expected -notmatch '^[0-9a-f]{64}$' -or $expected -ne $actual) { throw 'SHA-256 mismatch; not installing' }

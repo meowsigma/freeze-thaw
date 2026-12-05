@@ -24,13 +24,15 @@ jobs:
         run: shellcheck install.sh
       - name: Smoke-test remote Unix installer with and without jq
         if: runner.os != 'Windows'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         shell: bash
         run: |
           set -euo pipefail
           work=$(mktemp -d "$RUNNER_TEMP/freeze-thaw-remote.XXXXXX")
           trap 'rm -rf "$work"' EXIT
           unset FREEZE_THAW_ASSET_DIR
-          mkdir "$work/with-jq" "$work/without-jq" "$work/tools"
+          mkdir "$work/with-jq" "$work/without-jq" "$work/api-unreachable" "$work/tools"
           command -v jq
           # An allowlisted PATH also hides jq when the OS ships it in /usr/bin.
           for tool in awk chmod curl ln mkdir mktemp mv readlink rm sed sh touch uname; do
@@ -41,16 +43,21 @@ jobs:
           hash=sha256sum
           if ! command -v "$hash" >/dev/null; then hash=shasum; fi
           ln -s "$(command -v "$hash")" "$work/tools/$hash"
-          for mode in with-jq without-jq; do
+          for mode in with-jq without-jq api-unreachable; do
             (
               export HOME="$work/$mode" XDG_CONFIG_HOME="$work/$mode/config"
               if [ "$mode" = without-jq ]; then
                 export PATH="$work/tools"
                 if command -v jq; then exit 1; fi
               fi
+              if [ "$mode" = api-unreachable ]; then export FREEZE_THAW_TEST_API_UNREACHABLE=1; fi
               sh install.sh --version v0.1.0 2>"$HOME/install.stderr" || { /bin/cat "$HOME/install.stderr"; exit 1; }
               # This tag has API digests. Falling back here would hide a parser regression.
-              if /usr/bin/grep -F "weaker integrity check" "$HOME/install.stderr"; then exit 1; fi
+              if [ "$mode" = api-unreachable ]; then
+                /usr/bin/grep -F 'GitHub API digest unavailable' "$HOME/install.stderr"
+              elif /usr/bin/grep -F 'weaker integrity check' "$HOME/install.stderr"; then
+                exit 1
+              fi
               test "$("$HOME/.local/bin/freeze-thaw" --version)" = 'freeze-thaw 0.1.0'
               sh install.sh --uninstall
               test ! -e "$HOME/.local/bin/freeze-thaw"

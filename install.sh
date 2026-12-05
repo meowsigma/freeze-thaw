@@ -75,11 +75,18 @@ main() {
     trap 'rm -rf "$tmp"' EXIT
     trap 'exit 1' HUP INT TERM
     if [ -z "$asset_dir" ]; then
-        curl --proto '=https' -fsSL --retry 3 "https://api.github.com/repos/$repo/releases/$release" -o "$tmp/release.json"
-        if command -v jq >/dev/null 2>&1; then
-            tag=$(jq -er '.tag_name | strings' "$tmp/release.json") || fail 'Release metadata has no tag'
+        api_available=no
+        if release_metadata; then
+            api_available=yes
+            if command -v jq >/dev/null 2>&1; then
+                tag=$(jq -er '.tag_name | strings' "$tmp/release.json") || fail 'Release metadata has no tag'
+            else
+                tag=$(sed -n 's/^  "tag_name": "\([a-zA-Z0-9._-]*\)",\{0,1\}$/\1/p' "$tmp/release.json")
+            fi
+        elif [ "$version" = latest ]; then
+            tag=$(latest_tag) || fail 'Could not resolve the latest release without the GitHub API'
         else
-            tag=$(sed -n 's/^  "tag_name": "\([a-zA-Z0-9._-]*\)",\{0,1\}$/\1/p' "$tmp/release.json")
+            tag=$version
         fi
         case $tag in v?*) ;; *) fail 'Invalid tag in release metadata' ;; esac
         case $tag in *[!a-zA-Z0-9._-]*) fail 'Invalid tag in release metadata' ;; esac
@@ -110,6 +117,39 @@ main() {
         systemctl --user enable --now freeze-thaw-autosave.timer
     fi
     printf 'Installed %s; add %s to PATH if needed.\n' "$exe" "$bin"
+}
+release_metadata() (
+    # Keep credentials out of argv, curl tracing, and shell xtrace. Do not
+    # follow API redirects or send credentials to the test endpoint.
+    set +x
+    api=https://api.github.com
+    token=${GITHUB_TOKEN:-${GH_TOKEN:-}}
+    if [ "${FREEZE_THAW_TEST_API_UNREACHABLE:-}" = 1 ]; then
+        api=https://freeze-thaw-api.invalid
+        token=
+    fi
+    set -- --proto '=https' -fsS --connect-timeout 5 --max-time 15 \
+        "$api/repos/$repo/releases/$release" -o "$tmp/release.json"
+    status=$(
+        if [ -n "$token" ]; then
+            printf '%s: %s %s\n' Authorization Bearer "$token" | curl -q -H @- -w '%{http_code}' "$@" 2>/dev/null
+        else
+            curl -q -w '%{http_code}' "$@" 2>/dev/null
+        fi
+    ) || return 1
+    [ "$status" = 200 ]
+)
+latest_tag() {
+    prefix=https://github.com/$repo/releases/tag/
+    curl -q --proto '=https' -fsSI --connect-timeout 5 --max-time 15 \
+        "https://github.com/$repo/releases/latest" > "$tmp/latest.headers" || return 1
+    awk -v prefix="$prefix" '
+        tolower($1) == "location:" {
+            sub(/\r$/, "", $2)
+            if (index($2, prefix) == 1) { count++; tag = substr($2, length(prefix) + 1) }
+        }
+        END { if (count != 1) exit 1; print tag }
+    ' "$tmp/latest.headers"
 }
 release_digest() {
     if command -v jq >/dev/null 2>&1; then
@@ -148,17 +188,20 @@ stage() {
         expected=$(awk 'NR==1 {print tolower($1)}' "$asset_dir/$file.sha256")
     else
         url=https://github.com/$repo/releases/download/$tag/$file
-        digest=$(release_digest "$file") || fail "Could not read tagged release digest for $file"
+        digest=
+        if [ "$api_available" = yes ]; then
+            digest=$(release_digest "$file") || fail "Could not read tagged release digest for $file"
+        fi
         if [ -n "$digest" ]; then
             case $digest in sha256:*) expected=${digest#sha256:} ;; *) fail "Invalid release digest for $file" ;; esac
             case $expected in *[!0-9a-f]*) fail "Invalid release digest for $file" ;; esac
             [ "${#expected}" -eq 64 ] || fail "Invalid release digest for $file"
         else
-            printf '%s\n' "No release digest for $file; using its .sha256 sidecar (weaker integrity check)." >&2
-            curl --proto '=https' -fsSL --retry 3 "$url.sha256" -o "$tmp/$file.sha256"
+            printf '%s\n' "GitHub API digest unavailable for $file; using its .sha256 sidecar (weaker integrity check)." >&2
+            curl -q --proto '=https' -fsSL --retry 3 "$url.sha256" -o "$tmp/$file.sha256"
             expected=$(awk 'NR==1 {print tolower($1)}' "$tmp/$file.sha256")
         fi
-        curl --proto '=https' -fsSL --retry 3 "$url" -o "$tmp/$file"
+        curl -q --proto '=https' -fsSL --retry 3 "$url" -o "$tmp/$file"
     fi
     if command -v sha256sum >/dev/null 2>&1; then actual=$(sha256sum < "$tmp/$file");
     else actual=$(shasum -a 256 < "$tmp/$file"); fi
