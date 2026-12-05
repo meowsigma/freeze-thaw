@@ -35,28 +35,14 @@ fn browser_root(path: &str) -> Option<&'static str> {
 }
 
 #[cfg(any(windows, test))]
-fn pair(
-    saved: &[freeze_thaw_core::model::Window],
-    live: &[freeze_thaw_core::model::Window],
-) -> Vec<Option<usize>> {
-    // HWNDs and PIDs can be recycled, especially across login/reboot. Compare
-    // full executable paths case-insensitively and reuse core's title scoring.
-    let mut saved = saved.to_vec();
-    let mut live = live.to_vec();
-    for window in &mut saved {
-        window.address.clear();
-        window.pid = 0;
-    }
-    for window in saved.iter_mut().chain(&mut live) {
-        window.class = exe_key(&window.class);
-    }
-    freeze_thaw_core::matching::pair(&saved, &live)
-}
+mod identity;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::identity::plan;
     use freeze_thaw_core::model::Window;
+    use freeze_thaw_core::thaw::Decision;
     use serde_json::json;
 
     #[test]
@@ -94,9 +80,34 @@ mod tests {
             class: saved.class.to_lowercase(),
             ..saved.clone()
         };
-        assert_eq!(
-            pair(&[saved], &[wrong_title, wrong_exe, matching]),
-            [Some(2)]
-        );
+        assert!(matches!(
+            plan(
+                &[saved],
+                vec![wrong_title, wrong_exe, matching],
+                exe_key,
+                |_| unreachable!()
+            )
+            .decisions
+            .as_slice(),
+            [Decision::Retain(2)]
+        ));
+    }
+    #[test]
+    fn another_document_from_same_exe_stays_missing() {
+        let saved = Window {
+            class: r"C:\editor.exe".into(),
+            title: "Draft A".into(),
+            ..Window::default()
+        };
+        let different = Window {
+            title: "Draft B".into(),
+            ..saved.clone()
+        };
+        assert!(matches!(
+            plan(&[saved], vec![different], exe_key, |_| Ok(vec![]))
+                .decisions
+                .as_slice(),
+            [Decision::Launch(_)]
+        ));
     }
 }

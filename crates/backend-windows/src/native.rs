@@ -1,4 +1,4 @@
-use super::{browser_root, exe_key, pair};
+use super::{browser_root, exe_key, identity};
 use anyhow::{Context, Result, bail};
 use freeze_thaw_core::{
     backend::{Backend, Placement},
@@ -68,6 +68,13 @@ impl Drop for Process {
     }
 }
 
+struct LocalArgs(*mut *mut u16);
+impl Drop for LocalArgs {
+    fn drop(&mut self) {
+        unsafe { LocalFree(self.0.cast()) };
+    }
+}
+
 fn monitor_info(handle: HMONITOR) -> Option<MONITORINFOEXW> {
     if handle.is_null() {
         return None;
@@ -100,6 +107,7 @@ fn command_line(process: &Process) -> Option<Vec<String>> {
     }
     // Keep the UNICODE_STRING naturally aligned.
     let mut buffer = vec![0usize; (bytes as usize).div_ceil(size_of::<usize>())];
+    let capacity = bytes;
     let status = unsafe {
         NtQueryInformationProcess(
             process.0,
@@ -109,7 +117,7 @@ fn command_line(process: &Process) -> Option<Vec<String>> {
             &mut bytes,
         )
     };
-    if status < 0 {
+    if status < 0 || bytes < size_of::<UNICODE_STRING>() as u32 || bytes > capacity {
         return None;
     }
     let command = unsafe { &*buffer.as_ptr().cast::<UNICODE_STRING>() };
@@ -117,7 +125,8 @@ fn command_line(process: &Process) -> Option<Vec<String>> {
     let length = command.Length as usize;
     if !offset.is_multiple_of(2)
         || !length.is_multiple_of(2)
-        || offset.checked_add(length)? > buffer.len() * size_of::<usize>()
+        || offset < size_of::<UNICODE_STRING>()
+        || offset.checked_add(length)? > bytes as usize
     {
         return None;
     }
@@ -134,15 +143,18 @@ fn command_line(process: &Process) -> Option<Vec<String>> {
     if args.is_null() {
         return None;
     }
+    let args = LocalArgs(args);
+    if count <= 0 || count as usize > text.len() {
+        return None;
+    }
     let result = (0..count as usize)
         .map(|i| unsafe {
             // CommandLineToArgvW owns this NUL-terminated table until LocalFree.
-            let arg = *args.add(i);
+            let arg = *args.0.add(i);
             let len = (0..).take_while(|&n| *arg.add(n) != 0).count();
             String::from_utf16_lossy(std::slice::from_raw_parts(arg, len))
         })
         .collect();
-    unsafe { LocalFree(args.cast()) };
     Some(result)
 }
 
@@ -170,8 +182,8 @@ fn read_window(hwnd: HWND) -> Option<Window> {
             (&mut cloaked as *mut u32).cast(),
             size_of::<u32>() as u32,
         )
-    } >= 0
-        && cloaked != 0
+    } < 0
+        || cloaked != 0
     {
         return None;
     }
@@ -196,7 +208,14 @@ fn read_window(hwnd: HWND) -> Option<Window> {
     if unsafe { QueryFullProcessImageNameW(process.0, 0, exe.as_mut_ptr(), &mut capacity) } == 0 {
         return None;
     }
-    let exe = String::from_utf16_lossy(&exe[..capacity as usize]);
+    let exe = String::from_utf16_lossy(exe.get(..capacity as usize)?);
+    if exe
+        .rsplit(['/', '\\'])
+        .next()
+        .is_some_and(|name| name.eq_ignore_ascii_case("ApplicationFrameHost.exe"))
+    {
+        return None;
+    }
     let mut args = command_line(&process).unwrap_or_default();
     // argv[0] is process-controlled. Use the verified image path instead.
     if !args.is_empty() {
@@ -217,20 +236,16 @@ fn read_window(hwnd: HWND) -> Option<Window> {
             json!([rect.left, rect.top, rect.right, rect.bottom]),
         ),
     ]);
-    if minimized || maximized {
-        extra.insert(
-            "win32_restore_to_maximized".into(),
-            json!(window_placement(hwnd).is_some_and(|p| p.flags & WPF_RESTORETOMAXIMIZED != 0)),
-        );
-        if let Some(p) = window_placement(hwnd) {
-            rect = p.rcNormalPosition;
-            if let Some(info) = &monitor {
-                let [x, y] = work_offset(info);
-                rect.left += x;
-                rect.right += x;
-                rect.top += y;
-                rect.bottom += y;
-            }
+    if (minimized || maximized)
+        && let Some(p) = window_placement(hwnd)
+    {
+        rect = p.rcNormalPosition;
+        if let Some(info) = &monitor {
+            let [x, y] = work_offset(info);
+            rect.left += x;
+            rect.right += x;
+            rect.top += y;
+            rect.bottom += y;
         }
     }
     if let Some(root) = browser_root(&exe) {
@@ -299,6 +314,24 @@ fn handle(address: &str) -> Result<HWND> {
     Ok(hwnd)
 }
 
+fn standard_launch_window(w: &Window) -> bool {
+    let Ok(hwnd) = handle(&w.address) else {
+        return false;
+    };
+    let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32;
+    style & (WS_CAPTION | WS_SYSMENU) == (WS_CAPTION | WS_SYSMENU)
+        && unsafe { GetWindow(hwnd, GW_OWNER) }.is_null()
+}
+
+fn verify_identity(hwnd: HWND, entry: &Window) -> Result<()> {
+    let current = read_window(hwnd).context("window is no longer eligible")?;
+    anyhow::ensure!(
+        current.pid == entry.pid && identity::same(entry, &current, exe_key),
+        "window identity changed before placement"
+    );
+    Ok(())
+}
+
 fn set_position(hwnd: HWND, at: [i32; 2], size: [i32; 2]) -> Result<()> {
     anyhow::ensure!(size.into_iter().all(|side| side > 0), "invalid window size");
     if unsafe {
@@ -351,31 +384,30 @@ impl Windows {
             .spawn()
             .with_context(|| format!("launching {exe}"))?;
         let deadline = Instant::now() + Duration::from_secs(5);
-        let mut single = None;
+        let mut stable = None;
         while Instant::now() < deadline {
             if child.try_wait()?.is_some() {
                 return Ok(None);
             }
-            let candidates = self
-                .windows()?
-                .into_iter()
-                .filter(|new| {
-                    new.pid == child.id()
-                        && exe_key(&new.class) == exe_key(exe)
-                        && !prior.contains(&new.address)
-                })
-                .collect::<Vec<_>>();
-            if let Some(found) = pair(std::slice::from_ref(w), &candidates)[0] {
-                return Ok(Some(candidates[found].clone()));
-            }
-            single = if candidates.len() == 1 {
-                candidates.into_iter().next()
+            let windows = self.windows()?;
+            let candidate = identity::launch_candidate(w, windows, child.id(), &prior, exe_key)
+                .map_err(anyhow::Error::msg)?;
+            if let Some(candidate) = candidate.filter(standard_launch_window) {
+                let (address, since) =
+                    stable.get_or_insert_with(|| (candidate.address.clone(), Instant::now()));
+                if *address != candidate.address {
+                    stable = Some((candidate.address.clone(), Instant::now()));
+                } else if since.elapsed() >= Duration::from_millis(300)
+                    && child.try_wait()?.is_none()
+                {
+                    return Ok(Some(candidate));
+                }
             } else {
-                None
-            };
+                stable = None;
+            }
             thread::sleep(Duration::from_millis(100));
         }
-        Ok(single)
+        Ok(None)
     }
 
     pub fn prepare_restore(&self) -> Result<()> {
@@ -383,8 +415,7 @@ impl Windows {
     }
     pub fn build_thaw_plan(&self, saved: &[Window]) -> Result<DesktopPlan> {
         let live = self.windows()?;
-        let matched = pair(saved, &live);
-        Ok(DesktopPlan::build(saved, live, matched, |w| {
+        Ok(identity::plan(saved, live, exe_key, |w| {
             Self::launch_argv(w).map_err(|e| e.to_string())
         }))
     }
@@ -433,9 +464,6 @@ impl Windows {
     fn restore_placement(&self, target: &Window, entry: &Window) -> Result<()> {
         let _dpi = Dpi::enter()?;
         let hwnd = handle(&entry.address)?;
-        let mut pid = 0;
-        unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
-        anyhow::ensure!(pid == entry.pid, "window handle was recycled");
         let [x, y] = target.at;
         let [width, height] = target.size;
         anyhow::ensure!(width > 0 && height > 0, "invalid window size");
@@ -467,17 +495,8 @@ impl Windows {
             .get("win32_maximized")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        let restore_maximized = target
-            .extra
-            .get("win32_restore_to_maximized")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
         let mut placement = window_placement(hwnd).context("GetWindowPlacement")?;
-        placement.flags = if minimized && restore_maximized {
-            WPF_RESTORETOMAXIMIZED
-        } else {
-            0
-        };
+        placement.flags = 0;
         placement.showCmd = if minimized {
             SW_SHOWMINNOACTIVE
         } else if maximized {
@@ -491,10 +510,12 @@ impl Windows {
             right: rect.right - dx,
             bottom: rect.bottom - dy,
         };
+        verify_identity(hwnd, entry)?;
         if unsafe { SetWindowPlacement(hwnd, &placement) } == 0 {
             return Err(io::Error::last_os_error()).context("SetWindowPlacement");
         }
         if !minimized && !maximized {
+            verify_identity(hwnd, entry)?;
             set_position(hwnd, [rect.left, rect.top], target.size)?;
         }
         Ok(())
