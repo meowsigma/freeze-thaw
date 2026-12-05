@@ -63,13 +63,11 @@ pub struct ThawPlan {
 impl Hyprland {
     /// Build without dispatching, launching, migrating or writing state.
     pub fn build_thaw_plan(&self, snapshot: &Snapshot, only: &[i32]) -> Result<ThawPlan> {
-        let mut windows = self.windows()?;
-        browsers::add_identities(&mut windows);
         Ok(ThawPlan::build(
             snapshot,
             only,
-            windows,
-            self.monitors().unwrap_or_default(),
+            self.windows()?,
+            self.monitors()?,
         ))
     }
 }
@@ -77,7 +75,7 @@ impl ThawPlan {
     fn build(
         snapshot: &Snapshot,
         only: &[i32],
-        baseline: Vec<Window>,
+        mut baseline: Vec<Window>,
         monitors: Vec<Monitor>,
     ) -> Self {
         let mut saved: Vec<_> = snapshot
@@ -87,13 +85,13 @@ impl ThawPlan {
             .cloned()
             .collect();
         sort_windows(&mut saved);
+        let mut matching = saved.clone();
+        browsers::matching_inputs(&mut matching, &mut baseline);
         let live: Vec<_> = baseline
             .iter()
             .enumerate()
             .filter(|(_, w)| tracked(w))
             .collect();
-        let mut matching = saved.clone();
-        browsers::add_saved_identities(&mut matching);
         let matched: Vec<_> = pair(
             &matching,
             &live.iter().map(|(_, w)| (*w).clone()).collect::<Vec<_>>(),
@@ -348,7 +346,12 @@ impl ThawPlan {
             if let Some(session) = self.sessions.get(&i) {
                 row["session"] = session.clone();
                 let agent = session["agent"].as_str().unwrap_or_default();
-                if session["found"] == false {
+                if let Some(warning) = session["warning"].as_str() {
+                    warnings.push(format!(
+                        "ws{} {agent}: session unverified: {warning}",
+                        e.workspace
+                    ));
+                } else if session["found"] == false {
                     warnings.push(format!(
                         "ws{} {agent}: session {} not found",
                         e.workspace,

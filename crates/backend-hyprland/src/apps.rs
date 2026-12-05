@@ -81,10 +81,26 @@ fn hermes(title: &str) -> Option<String> {
     let sql = format!(
         "SELECT id FROM (SELECT id, 0 AS priority, started_at AS stamp FROM sessions WHERE title = '{title}' UNION ALL SELECT id, 1, started_at FROM sessions WHERE title LIKE '{prefix}%' UNION ALL SELECT s.id, 2, s.started_at FROM sessions s WHERE (SELECT m.content FROM messages m WHERE m.session_id=s.id AND m.role='user' ORDER BY m.id LIMIT 1) LIKE '{prefix}%') ORDER BY priority, stamp DESC LIMIT 1;"
     );
-    readonly_sqlite(&home().join(".hermes/state.db"), &sql).filter(|sid| {
-        sid.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
-    })
+    readonly_sqlite(&home().join(".hermes/state.db"), &sql)
+        .ok()
+        .flatten()
+        .filter(|sid| {
+            sid.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+        })
+}
+pub(crate) fn parent_pid(pid: u32) -> Option<u32> {
+    text(&proc(pid, "stat"))
+        .rsplit_once(')')?
+        .1
+        .split_whitespace()
+        .nth(1)?
+        .parse()
+        .ok()
+}
+pub(crate) fn valid_proc_key(pid: u32) -> Option<String> {
+    let key = proc_key(pid);
+    (!key.starts_with(':') && !key.ends_with(":?")).then_some(key)
 }
 pub(crate) fn proc_key(pid: u32) -> String {
     let s = text(&proc(pid, "stat"));
@@ -112,6 +128,9 @@ pub(crate) fn capture(h: &Hyprland, state: &Path, scope: &[i32]) -> Result<Vec<W
             .map(|m| m.name.clone())
             .unwrap_or_default();
         if w.class != "foot" {
+            if let Some(key) = valid_proc_key(w.pid) {
+                w.extra.insert("proc_identity".into(), json!(key));
+            }
             w.cmd = Some(argv(w.pid));
             continue;
         }
@@ -133,7 +152,16 @@ pub(crate) fn capture(h: &Hyprland, state: &Path, scope: &[i32]) -> Result<Vec<W
                     } else {
                         hermes(&w.title)
                     };
-                    w.shell_cmd = Some(if let Some(id) = id {
+                    let args = argv(child);
+                    let known = shlex::try_join(args.iter().map(String::as_str))
+                        .ok()
+                        .filter(|cmd| {
+                            resume_fields(cmd).is_some_and(|(agent, _, _)| agent == kind)
+                        });
+                    w.shell_cmd = Some(if let Some(cmd) = known {
+                        cache.insert(k, cmd.clone());
+                        cmd
+                    } else if let Some(id) = id {
                         let cmd = format!("{kind} --resume {id}");
                         cache.insert(k, cmd.clone());
                         cmd
@@ -201,13 +229,9 @@ pub(crate) fn launch_planned(
     while start.elapsed() < Duration::from_secs(10) {
         if let Some(w) = h.windows()?.into_iter().find(|c| {
             !known.contains(&c.address)
-                && (if w.class == "foot" {
-                    c.pid == pid && owned.owns(c)
-                } else {
-                    class_key(&c.class) == class_key(&w.class)
-                })
+                && owned.belongs_to(c, pid)
+                && class_key(&c.class) == class_key(&w.class)
         }) {
-            owned.pick(&w.address);
             return Ok(Some(w));
         }
         thread::sleep(Duration::from_millis(250));
@@ -256,9 +280,9 @@ fn resume_fields(cmd: &str) -> Option<(String, String, Option<String>)> {
         flag("--profile").or_else(|| flag("-p")).map(str::to_owned),
     ))
 }
-fn readonly_sqlite(db: &Path, sql: &str) -> Option<String> {
-    if !db.is_file() {
-        return None;
+fn readonly_sqlite(db: &Path, sql: &str) -> Result<Option<String>> {
+    if !db.try_exists().context("checking session database")? {
+        return Ok(None);
     }
     let mut uri = String::from("file:");
     for &b in db.as_os_str().as_encoded_bytes() {
@@ -271,30 +295,32 @@ fn readonly_sqlite(db: &Path, sql: &str) -> Option<String> {
     }
     let mut wal = db.as_os_str().to_owned();
     wal.push("-wal");
-    uri.push_str(if Path::new(&wal).exists() {
-        "?mode=ro"
-    } else {
-        "?mode=ro&immutable=1"
-    });
+    let check_wal = || -> Result<()> {
+        match fs::metadata(&wal) {
+            Ok(m) if m.len() > 0 => {
+                anyhow::bail!("active SQLite WAL; cannot verify without risking sidecar writes")
+            }
+            Ok(_) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e).context("checking SQLite WAL"),
+        }
+    };
+    // An ordinary read-only SQLite connection may create -shm. Immutable
+    // opens never do, but cannot be trusted when uncheckpointed data exists.
+    check_wal()?;
+    uri.push_str("?mode=ro&immutable=1");
     let result = Command::new("sqlite3")
-        .args([
-            "-readonly",
-            "-batch",
-            "-init",
-            "/dev/null",
-            "-cmd",
-            ".timeout 500",
-            "--",
-            &uri,
-            sql,
-        ])
+        .args(["-readonly", "-batch", "-init", "/dev/null", "--", &uri, sql])
         .output()
-        .ok()?;
-    result
-        .status
-        .success()
-        .then(|| String::from_utf8_lossy(&result.stdout).trim().to_owned())
-        .filter(|s| !s.is_empty())
+        .context("running sqlite3")?;
+    anyhow::ensure!(
+        result.status.success(),
+        "sqlite3 query failed ({})",
+        result.status
+    );
+    check_wal()?;
+    let output = String::from_utf8_lossy(&result.stdout).trim().to_owned();
+    Ok((!output.is_empty()).then_some(output))
 }
 pub(crate) fn resume_info(cmd: &str) -> Option<Value> {
     let (agent, id, profile) = resume_fields(cmd)?;
@@ -313,16 +339,19 @@ pub(crate) fn resume_info(cmd: &str) -> Option<Value> {
                 id.replace('\'', "''")
             ),
         )
-        .is_some()
+        .map(|row| row.is_some())
     } else {
-        id.len() == 36
+        Ok(id.len() == 36
             && id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
             && home()
                 .join(".gemini/antigravity-cli/conversations")
                 .join(format!("{id}.db"))
-                .is_file()
+                .is_file())
     };
-    Some(json!({"agent":agent,"id":id,"found":found}))
+    Some(match found {
+        Ok(found) => json!({"agent":agent,"id":id,"found":found}),
+        Err(e) => json!({"agent":agent,"id":id,"found":null,"warning":format!("{e:#}")}),
+    })
 }
 #[cfg(test)]
 mod tests {
@@ -343,13 +372,10 @@ mod tests {
         assert!(created.unwrap().status.success());
         let before = fs::read(&db).unwrap();
         assert_eq!(
-            readonly_sqlite(&db, "select id from sessions"),
+            readonly_sqlite(&db, "select id from sessions").unwrap(),
             Some("s1".into())
         );
-        assert_eq!(
-            readonly_sqlite(&db, "delete from sessions returning id"),
-            None
-        );
+        assert!(readonly_sqlite(&db, "delete from sessions returning id").is_err());
         assert_eq!(before, fs::read(&db).unwrap());
         assert_eq!(fs::read_dir(db.parent().unwrap()).unwrap().count(), 1);
     }

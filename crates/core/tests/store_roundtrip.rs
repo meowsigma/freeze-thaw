@@ -125,6 +125,33 @@ fn status_reuses_inode_and_includes_undo_and_thaw_history() {
 }
 #[cfg(unix)]
 #[test]
+fn migration_preserves_bytes_without_republishing_public_modes() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = Temp::new();
+    let s = &temp.0;
+    fs::remove_dir(s.path("freezes")).unwrap();
+    let input = s.path("layout.json");
+    let bytes = serde_json::to_vec(&Snapshot {
+        saved: Local::now().format("%F %T").to_string(),
+        ..example()
+    })
+    .unwrap();
+    fs::write(&input, &bytes).unwrap();
+    fs::set_permissions(&input, fs::Permissions::from_mode(0o644)).unwrap();
+    s.initialize().unwrap();
+    for migrated in [
+        s.path("legacy/layout.json"),
+        s.list("autosaves").pop().unwrap(),
+    ] {
+        assert_eq!(fs::read(&migrated).unwrap(), bytes);
+        assert_eq!(
+            fs::metadata(migrated).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+}
+#[cfg(unix)]
+#[test]
 fn snapshots_with_tab_urls_are_owner_only() {
     use std::os::unix::fs::PermissionsExt;
     let temp = Temp::new();

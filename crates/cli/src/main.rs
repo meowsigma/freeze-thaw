@@ -1,15 +1,14 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use freeze_thaw_core::{
-    model::Snapshot,
-    store::{Store, load},
-};
+#[cfg(any(target_os = "macos", windows))]
+use freeze_thaw_core::store::load;
+use freeze_thaw_core::{model::Snapshot, store::Store};
 use std::{env, path::PathBuf};
 
 #[derive(Parser)]
 #[command(
     version,
-    about = "Save and restore desktop windows (window-layout compatible)"
+    about = "Save and restore desktop windows (window-layout compatible). With no subcommand, runs show."
 )]
 struct Cli {
     /// Suppress informational notifications (not the actionable login offer).
@@ -34,30 +33,36 @@ enum Verb {
     /// Restore the selected snapshot (or one specified explicitly).
     #[command(alias = "restore")]
     Thaw {
+        /// Limit restore to comma-separated positive workspace IDs (Hyprland only).
         #[arg(long,value_delimiter=',',value_parser=ws_id)]
         ws: Vec<i32>,
+        /// Read this snapshot instead of the default; cannot be combined with PATH.
         #[arg(long, conflicts_with = "path")]
         file: Option<PathBuf>,
+        /// Snapshot to read, as an alternative to --file.
         path: Option<PathBuf>,
+        /// Preview without modifying files, moving windows, or launching apps.
         #[arg(long)]
         dry_run: bool,
+        /// Print the preview as JSON (requires --dry-run).
         #[arg(long, requires = "dry_run")]
         json: bool,
     },
     /// Pick the snapshot used for thaw (without moving anything).
-    Use {
-        file: PathBuf,
-    },
+    Use { file: PathBuf },
     /// Name a snapshot; omit the name or use an empty string to clear it.
-    Name {
-        file: PathBuf,
-        name: Vec<String>,
-    },
+    Name { file: PathBuf, name: Vec<String> },
+    /// Undo the last freeze or snapshot selection.
     Undo,
+    /// Save a background recovery snapshot.
     Autosave,
+    /// Offer restoration if saved windows are missing.
     Login,
+    /// Report the current snapshot and open/missing windows as JSON.
     Status,
+    /// Dismiss the pending thaw indicator.
     Seen,
+    /// Show the current snapshot without moving any windows.
     Show,
 }
 fn ws_id(v: &str) -> std::result::Result<i32, String> {
@@ -84,8 +89,7 @@ fn main() -> Result<()> {
     let store = Store::new(std::path::absolute(root)?);
     let verb = cli.command.unwrap_or(Verb::Show);
     if matches!(verb, Verb::Show) {
-        show(&store);
-        return Ok(());
+        return show(&store);
     }
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     if let Verb::Thaw {
@@ -105,10 +109,15 @@ fn main() -> Result<()> {
     }
     result
 }
-fn show(store: &Store) {
-    let Some(d) = store.source().as_deref().and_then(load::<Snapshot>) else {
+fn show(store: &Store) -> Result<()> {
+    let mut warnings = vec![];
+    let resolved = store.resolve_source(None, &mut warnings)?;
+    for warning in warnings {
+        eprintln!("{warning}");
+    }
+    let Some((_, d)) = resolved else {
         println!("nothing frozen");
-        return;
+        return Ok(());
     };
     println!("frozen {} {}", d.saved, d.name.unwrap_or_default());
     for e in d.windows {
@@ -122,6 +131,7 @@ fn show(store: &Store) {
             e.shell_cmd.unwrap_or_default()
         );
     }
+    Ok(())
 }
 
 #[cfg(any(target_os = "macos", windows))]
@@ -140,8 +150,8 @@ mod platform {
     use chrono::{DateTime, Local};
     use freeze_thaw_core::{
         backend::Backend,
-        status::{write_status, write_status_for},
-        store::save,
+        status::write_status_for_with_warnings,
+        store::{read_snapshot, save},
     };
     use freeze_thaw_hyprland::Hyprland;
     use serde_json::{Value, json};
@@ -176,8 +186,17 @@ mod platform {
             .as_secs_f64()
     }
     fn status(h: &Hyprland, s: &Store) -> Result<Value> {
-        let (wins, mons) = h.status_inputs()?;
-        write_status(s, &wins, &mons, epoch())
+        let mut warnings = vec![];
+        let mut source = s.resolve_source(None, &mut warnings)?;
+        let (wins, mons) = h.status_inputs(source.as_mut().map(|(_, snap)| snap))?;
+        write_status_for_with_warnings(
+            s,
+            &wins,
+            &mons,
+            epoch(),
+            source.as_ref().map(|(p, snap)| (p.as_path(), snap)),
+            &warnings,
+        )
     }
     fn notify(message: &str) {
         let _ = Command::new("notify-send")
@@ -201,15 +220,18 @@ mod platform {
         })
     }
     pub fn preview(s: &Store, path: Option<&Path>, ws: &[i32], json_out: bool) -> Result<()> {
-        let selected = s.source();
-        let mut report = json!({"source":null,"windows":[],"missing_monitors":[],"warnings":["nothing frozen yet"]});
-        if let Some(path) = path.or(selected.as_deref())
-            && let Some(snapshot) = load::<Snapshot>(path)
-        {
-            report = Hyprland::connect()?
+        let mut warnings = vec![];
+        let mut report = if let Some((path, snapshot)) = s.resolve_source(path, &mut warnings)? {
+            Hyprland::connect()?
                 .build_thaw_plan(&snapshot, ws)?
-                .preview(path, &snapshot);
-        }
+                .preview(&path, &snapshot)
+        } else {
+            json!({"source":null,"windows":[],"missing_monitors":[],"warnings":["nothing frozen yet"]})
+        };
+        report["warnings"]
+            .as_array_mut()
+            .unwrap()
+            .extend(warnings.into_iter().map(Value::String));
         if json_out {
             println!("{report}");
             return Ok(());
@@ -310,10 +332,10 @@ mod platform {
                     "  {} session {}: {}",
                     agent["agent"].as_str().unwrap_or(""),
                     agent["id"].as_str().unwrap_or(""),
-                    if agent["found"] == true {
-                        "found"
-                    } else {
-                        "not found"
+                    match agent["found"].as_bool() {
+                        Some(true) => "found",
+                        Some(false) => "not found",
+                        None => "unverified",
                     }
                 );
             }
@@ -335,13 +357,16 @@ mod platform {
         ws: &[i32],
         pinned: Option<&Snapshot>,
     ) -> Result<String> {
-        let selected = s.source();
-        let Some(path) = path.or(selected.as_deref()) else {
-            s.initialize()?;
-            return Ok("nothing frozen yet".into());
+        let mut warnings = vec![];
+        let file = if pinned.is_none() {
+            s.resolve_source(path, &mut warnings)?
+        } else {
+            None
         };
-        let file = pinned.is_none().then(|| load::<Snapshot>(path)).flatten();
-        let Some(d) = pinned.or(file.as_ref()) else {
+        for warning in warnings {
+            eprintln!("{warning}");
+        }
+        let Some(d) = pinned.or(file.as_ref().map(|(_, snap)| snap)) else {
             s.initialize()?;
             return Ok("nothing frozen yet".into());
         };
@@ -442,9 +467,8 @@ mod platform {
         }
     }
     fn offer(s: &Store) -> Result<String> {
-        let src = s.source();
-        let snap = src.as_deref().and_then(load::<Snapshot>);
-        let Some((src, snap)) = src.as_deref().zip(snap.as_ref()) else {
+        let mut warnings = vec![];
+        let Some((src, mut snap)) = s.resolve_source(None, &mut warnings)? else {
             status(&Hyprland::connect()?, s)?;
             return Ok("nothing missing".into());
         };
@@ -482,14 +506,21 @@ mod platform {
             );
         }
         let h = Hyprland::connect()?;
-        let (wins, mons) = h.status_inputs()?;
-        let st = write_status_for(s, &wins, &mons, epoch(), Some(src), Some(snap))?;
+        let (wins, mons) = h.status_inputs(Some(&mut snap))?;
+        let st = write_status_for_with_warnings(
+            s,
+            &wins,
+            &mons,
+            epoch(),
+            Some((&src, &snap)),
+            &warnings,
+        )?;
         let n = st["missing"].as_u64().unwrap_or_default();
         if n == 0 {
             return Ok("nothing missing".into());
         }
         s.set("pending-thaw", "")?;
-        write_status_for(s, &wins, &mons, epoch(), Some(src), Some(snap))?;
+        write_status_for_with_warnings(s, &wins, &mons, epoch(), Some((&src, &snap)), &warnings)?;
         let when = snap.saved.get(11..16).unwrap_or("");
         let note = if wait.missing.is_empty() {
             String::new()
@@ -516,7 +547,7 @@ mod platform {
             .context("offering thaw via notify-send")?
             .stdout;
         if String::from_utf8_lossy(&stdout).trim() == "default" {
-            thaw(&h, s, Some(src), &[], Some(snap))
+            thaw(&h, s, Some(&src), &[], Some(&snap))
         } else {
             Ok("offered a thaw".into())
         }
@@ -551,7 +582,7 @@ mod platform {
             Verb::Undo => (s.undo()?, true),
             Verb::Use { file } => {
                 s.select(&file)?;
-                let d = load::<Snapshot>(&s.safe(&file)?).context("invalid snapshot")?;
+                let d = read_snapshot(&s.safe(&file)?)?;
                 (
                     format!(
                         "Thaw now uses {} from {}",
@@ -566,7 +597,7 @@ mod platform {
             }
             Verb::Name { file, name } => {
                 let file = s.safe(&file)?;
-                let mut d = load::<Snapshot>(&file).context("invalid snapshot")?;
+                let mut d = read_snapshot(&file)?;
                 let name: String = name
                     .join(" ")
                     .split_whitespace()

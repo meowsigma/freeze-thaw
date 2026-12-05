@@ -1,0 +1,157 @@
+"""CLI regressions on a query-only Unix socket; no compositor or GUI is launched."""
+import json
+import os
+from pathlib import Path
+import shutil
+import socket
+import sqlite3
+import subprocess
+import tempfile
+import threading
+import unittest
+
+BIN = Path(__file__).resolve().parents[2] / 'target/debug/freeze-thaw'
+
+
+class LinuxCore(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix='wl-core-')
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.state = self.root / 'state'
+        self.freezes = self.state / 'freezes'
+        self.freezes.mkdir(parents=True)
+        self.tools = self.root / 'bin'
+        self.tools.mkdir()
+        self.env = dict(os.environ, HOME=str(self.root), XDG_CONFIG_HOME=str(self.root / 'config'),
+                        HERMES_HOME=str(self.root / 'hermes'), PATH=str(self.tools),
+                        HYPRLAND_INSTANCE_SIGNATURE='test', XDG_RUNTIME_DIR=str(self.root))
+        path = self.root / 'hypr/test/.socket.sock'
+        path.parent.mkdir(parents=True)
+        self.sock = socket.socket(socket.AF_UNIX)
+        self.addCleanup(self.sock.close)
+        self.sock.bind(str(path))
+        self.sock.listen()
+        self.sock.settimeout(0.1)
+        self.reply = {b'j/clients': [], b'j/monitors': [dict(id=0, name='TEST', x=0, y=0,
+                      focused=True, activeWorkspace=dict(id=2))]}
+        self.requests = []
+        self.stop = threading.Event()
+        self.thread = threading.Thread(target=self.serve)
+        self.thread.start()
+        self.addCleanup(self.cleanup)
+
+    def cleanup(self):
+        self.stop.set()
+        self.thread.join()
+        self.assertLessEqual(set(self.requests), {b'j/clients', b'j/monitors'})
+
+    def serve(self):
+        while not self.stop.is_set():
+            try:
+                conn, _ = self.sock.accept()
+            except TimeoutError:
+                continue
+            with conn:
+                request = conn.recv(4096)
+                self.requests.append(request)
+                conn.sendall(json.dumps(self.reply.get(request)).encode())
+
+    def cli(self, *args, check=True):
+        p = subprocess.run([BIN, '--state-dir', self.state, *args], env=self.env,
+                           capture_output=True, text=True, timeout=10)
+        if check:
+            self.assertEqual(p.returncode, 0, p.stderr)
+        return p
+
+    def freeze(self, **changes):
+        w = dict(class_='foot', title='Example window', floating=False, at=[0, 0],
+                 size=[300, 300], workspace=2, monitor=0, monitor_name='TEST')
+        w.update(changes)
+        w['class'] = w.pop('class_')
+        path = self.freezes / '20260101-000000.json'
+        path.write_text(json.dumps(dict(saved='2026-01-01 00:00:00', windows=[w])))
+        return path
+
+    def preview(self):
+        return json.loads(self.cli('thaw', '--dry-run', '--json').stdout)
+
+    def test_legacy_browser_status_plan_and_login_agree(self):
+        self.freeze(class_='brave-browser', cmd=['brave-browser', '--user-data-dir', str(self.root / 'other')])
+        # These marker executables cannot launch a GUI. The offer is dismissed.
+        for name in ['brave-browser', 'notify-send']:
+            path = self.tools / name
+            path.write_text('#!/bin/sh\nexit 0\n')
+            path.chmod(0o700)
+        self.reply[b'j/clients'] = [{'class': 'brave', 'title': 'Example window', 'floating': False,
+                                     'at': [0, 0], 'size': [300, 300], 'workspace': {'id': 2},
+                                     'monitor': 0, 'pid': 0, 'address': '0x1', 'mapped': True}]
+        self.assertEqual(self.preview()['windows'][0]['action'], 'will_relaunch')
+        status = json.loads(self.cli('status').stdout)
+        login = self.cli('login').stdout
+        offered = json.loads((self.state / 'status.json').read_text())
+        self.assertEqual((status['missing'], login.strip(), offered['pending']),
+                         (1, 'offered a thaw', True))
+
+    def test_corrupt_newest_is_skipped_in_status_and_preview(self):
+        old = self.freeze()
+        corrupt = self.freezes / '20260102-000000.json'
+        corrupt.write_text('{')
+        for report in (self.preview(), json.loads(self.cli('status').stdout)):
+            self.assertEqual(report['source']['file'], str(old))
+            self.assertTrue(any(str(corrupt) in w for w in report['warnings']))
+        self.assertEqual(corrupt.read_text(), '{')
+
+    def test_explicit_missing_and_invalid_sources_fail(self):
+        self.freeze()
+        corrupt = self.freezes / 'invalid.json'
+        corrupt.write_text('{"saved":"2026-01-01 00:00:00","windows":[{}]}')
+        for path in (self.freezes / 'missing.json', corrupt):
+            for args in (('thaw', '--dry-run', '--file'), ('thaw', '--file'), ('use',)):
+                with self.subTest(path=path, args=args):
+                    p = self.cli(*args, path, check=False)
+                    self.assertNotEqual(p.returncode, 0, p.stdout)
+                    self.assertIn(str(path), p.stderr)
+        (self.state / 'current').write_text(str(corrupt))
+        self.assertNotEqual(self.cli('thaw', '--dry-run', check=False).returncode, 0)
+
+    def db(self):
+        self.freeze(shell_cmd='hermes --resume test_sid')
+        db = Path(self.env['HERMES_HOME']) / 'state.db'
+        db.parent.mkdir()
+        return db
+
+    @unittest.skipUnless(shutil.which('sqlite3'), 'requires sqlite3')
+    def test_preview_never_creates_sqlite_shared_memory(self):
+        (self.tools / 'sqlite3').symlink_to(shutil.which('sqlite3'))
+        db = self.db()
+        conn = sqlite3.connect(db)
+        self.addCleanup(conn.close)
+        conn.execute('PRAGMA journal_mode=WAL')
+        conn.executescript("CREATE TABLE sessions(id); INSERT INTO sessions VALUES ('test_sid');")
+        Path(str(db) + '-shm').unlink()
+        manifest = lambda: {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in self.root.rglob('*') if p.is_file()}
+        before = manifest()
+        row = self.preview()['windows'][0]['session']
+        self.assertTrue(manifest() == before, 'preview changed file contents, mtime, or names')
+        self.assertIsNone(row['found'])
+        self.assertIn('WAL', row['warning'])
+
+    def test_sqlite_unavailable_is_not_session_missing(self):
+        db = self.db()
+        with sqlite3.connect(db) as conn:
+            conn.executescript("CREATE TABLE sessions(id); INSERT INTO sessions VALUES ('test_sid');")
+        row = self.preview()['windows'][0]['session']
+        self.assertIsNone(row['found'])
+        self.assertIn('sqlite3', row['warning'])
+
+    def test_malformed_monitor_telemetry_fails_preview(self):
+        self.freeze()
+        self.reply[b'j/monitors'] = None
+        p = self.cli('thaw', '--dry-run', check=False)
+        self.assertNotEqual(p.returncode, 0, p.stdout)
+        self.assertIn('monitors', p.stderr)
+
+
+if __name__ == '__main__':
+    unittest.main()

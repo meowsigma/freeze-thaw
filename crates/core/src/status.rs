@@ -73,9 +73,16 @@ pub fn write_status(
     monitors: &[Monitor],
     now: f64,
 ) -> Result<Value> {
-    let src = store.source();
-    let data = src.as_deref().and_then(load::<Snapshot>);
-    write_status_for(store, live, monitors, now, src.as_deref(), data.as_ref())
+    let mut warnings = vec![];
+    let resolved = store.resolve_source(None, &mut warnings)?;
+    write_status_for_with_warnings(
+        store,
+        live,
+        monitors,
+        now,
+        resolved.as_ref().map(|(p, s)| (p.as_path(), s)),
+        &warnings,
+    )
 }
 pub fn write_status_for(
     store: &Store,
@@ -85,6 +92,17 @@ pub fn write_status_for(
     src: Option<&Path>,
     data: Option<&Snapshot>,
 ) -> Result<Value> {
+    write_status_for_with_warnings(store, live, monitors, now, src.zip(data), &[])
+}
+pub fn write_status_for_with_warnings(
+    store: &Store,
+    live: &[Window],
+    monitors: &[Monitor],
+    now: f64,
+    source: Option<(&Path, &Snapshot)>,
+    warnings: &[String],
+) -> Result<Value> {
+    let (src, data) = source.unzip();
     let path = src.and_then(Path::to_str);
     let mut out = build_status(
         path.zip(data).map(|(p, d)| {
@@ -102,6 +120,9 @@ pub fn write_status_for(
         monitors,
         store.path("pending-thaw").exists(),
     );
+    if !warnings.is_empty() {
+        out["warnings"] = json!(warnings);
+    }
     for folder in ["freezes", "autosaves"] {
         out[folder] = json!(
             store

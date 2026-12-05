@@ -1,6 +1,6 @@
 use crate::{
     Hyprland,
-    apps::{argv, home, normalize_argv, proc, proc_key, spawn},
+    apps::{argv, home, normalize_argv, parent_pid, proc, spawn, valid_proc_key},
 };
 use anyhow::{Result, ensure};
 use freeze_thaw_core::{
@@ -116,7 +116,11 @@ fn attach_profile(w: &mut Window, p: &Profile) {
         w.extra.insert("browser_profile".into(), json!(name));
     }
 }
-pub(crate) fn add_saved_identities(wins: &mut [Window]) {
+pub(crate) fn matching_inputs(saved: &mut [Window], live: &mut [Window]) {
+    add_saved_identities(saved);
+    add_identities(live);
+}
+fn add_saved_identities(wins: &mut [Window]) {
     for w in wins {
         if let Some(p) = profile(w, false) {
             attach_profile(w, &p);
@@ -131,6 +135,9 @@ pub(crate) fn add_identities(wins: &mut [Window]) {
         let original = w.cmd.replace(values.clone());
         if let Some(p) = profile(w, true) {
             attach_profile(w, &p);
+            if let Some(key) = valid_proc_key(w.pid) {
+                w.extra.insert("proc_identity".into(), json!(key));
+            }
         } else {
             w.cmd = original;
         }
@@ -301,8 +308,7 @@ impl Launches {
         }
     }
     pub(crate) fn track(&mut self, pid: u32) {
-        let key = proc_key(pid);
-        if !key.ends_with(":?") {
+        if let Some(key) = valid_proc_key(pid) {
             self.processes.insert(pid, key);
         }
     }
@@ -310,12 +316,26 @@ impl Launches {
         self.picked.insert(addr.into());
     }
     pub(crate) fn owns(&self, c: &Window) -> bool {
-        !self.baseline.contains(&c.address)
-            && !self.picked.contains(&c.address)
-            && self
-                .processes
-                .get(&c.pid)
-                .is_some_and(|key| *key == proc_key(c.pid))
+        self.processes.keys().any(|&pid| self.belongs_to(c, pid))
+    }
+    fn unassigned(&self, c: &Window) -> bool {
+        !self.baseline.contains(&c.address) && !self.picked.contains(&c.address)
+    }
+    pub(crate) fn belongs_to(&self, c: &Window, root: u32) -> bool {
+        if !self.unassigned(c) || !self.processes.contains_key(&root) {
+            return false;
+        }
+        let mut pid = c.pid;
+        for _ in 0..64 {
+            if pid == root {
+                return self.processes.get(&pid) == valid_proc_key(pid).as_ref();
+            }
+            let Some(parent) = parent_pid(pid).filter(|&p| p > 1 && p != pid) else {
+                break;
+            };
+            pid = parent;
+        }
+        false
     }
 }
 fn candidates(h: &Hyprland, p: &Profile, owned: &mut Launches) -> Result<Vec<Window>> {
@@ -391,12 +411,17 @@ fn find_explicit(
         if let Some(want) = &urls
             && !candidates.is_empty()
         {
-            capture_browser_tabs(&mut candidates);
-            if let Some(w) = unique(
-                candidates
-                    .into_iter()
-                    .filter(|c| tabs(c).as_ref() == Some(want) && profile_matches(w, c)),
-            ) {
+            let mut population = h.windows()?;
+            add_identities(&mut population);
+            population.retain(|c| {
+                meta(c, "browser_root").is_some_and(|r| std::path::Path::new(r) == p.root)
+            });
+            capture_browser_tabs(&mut population);
+            if let Some(w) = unique(population.into_iter().filter(|c| {
+                candidates.iter().any(|new| new.address == c.address)
+                    && tabs(c).as_ref() == Some(want)
+                    && profile_matches(w, c)
+            })) {
                 return Ok(Some(w));
             }
         }
@@ -493,11 +518,25 @@ pub(crate) fn restore_browsers(
                                 && browser_title(&c.title) == title
                         })
                         .filter(|c| match tabs(want) {
-                            Some(wanted) => tabs(c) == Some(wanted) && profile_matches(want, c),
+                            Some(wanted) => {
+                                tabs(c) == Some(wanted)
+                                    && profile_matches(want, c)
+                                    && want
+                                        .extra
+                                        .get("active")
+                                        .is_none_or(|active| c.extra.get("active") == Some(active))
+                            }
                             None => distinguishable(&title),
                         })
                         .cloned();
-                    if let Some(c) = unique(subset) {
+                    // Exact tab/profile/active matches are interchangeable. Legacy
+                    // title-only candidates still need to be unique.
+                    let candidate = if tabs(want).is_some() {
+                        subset.min_by(|a, b| a.address.cmp(&b.address))
+                    } else {
+                        unique(subset)
+                    };
+                    if let Some(c) = candidate {
                         select_tab(h, want, &c)?;
                         owned.pick(&c.address);
                         log.push(format!("reused browser startup window {}", c.address));

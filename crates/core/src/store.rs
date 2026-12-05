@@ -55,34 +55,56 @@ impl Store {
         files
     }
     pub fn source(&self) -> Option<PathBuf> {
-        let current = self.text("current");
-        if !current.is_empty() && Path::new(&current).exists() {
-            return Some(current.into());
+        self.resolve_source(None, &mut vec![])
+            .ok()
+            .flatten()
+            .map(|(p, _)| p)
+    }
+    pub fn resolve_source(
+        &self,
+        explicit: Option<&Path>,
+        warnings: &mut Vec<String>,
+    ) -> Result<Option<(PathBuf, Snapshot)>> {
+        let current = match fs::read_to_string(self.path("current")) {
+            Ok(p) => p,
+            Err(e) if e.kind() == ErrorKind::NotFound || explicit.is_some() => String::new(),
+            Err(e) => return Err(e).context("reading current snapshot selection"),
+        };
+        let selected = (!current.is_empty()).then(|| Path::new(&current));
+        if let Some(p) = explicit.or(selected) {
+            return Ok(Some((p.to_owned(), read_snapshot(p)?)));
         }
-        if let Some(p) = self.list("freezes").pop() {
-            return Some(p);
-        }
-        let mut autos = std::collections::BTreeMap::new();
-        for file in self.list("autosaves") {
-            if let Some(name) = file.file_name() {
-                autos.insert(name.to_owned(), file.clone());
-            }
-        }
+        let mut autos: Vec<_> = self
+            .list("autosaves")
+            .into_iter()
+            .filter_map(|p| Some((p.file_name()?.to_owned(), true, p)))
+            .collect();
         if !self.path("freezes").is_dir() {
-            let mut seen = HashSet::new();
             for p in self.legacy_paths() {
-                if let Some(v) = load::<Value>(&p)
-                    && let Some(saved) = v["saved"].as_str()
-                    && let Ok(dt) = NaiveDateTime::parse_from_str(saved, SAVED)
-                    && seen.insert(v["windows"].to_string())
-                {
-                    autos
-                        .entry(format!("{}.json", dt.format(STAMP)).into())
-                        .or_insert(p);
+                match read_snapshot(&p) {
+                    Ok(v) => {
+                        let key = NaiveDateTime::parse_from_str(&v.saved, SAVED)
+                            .map(|dt| format!("{}.json", dt.format(STAMP)))
+                            .unwrap_or_else(|_| v.saved);
+                        autos.push((key.into(), false, p));
+                    }
+                    Err(e) => warnings.push(format!("Skipping {e:#}")),
                 }
             }
         }
-        autos.pop_last().map(|(_, p)| p)
+        autos.sort();
+        for p in self
+            .list("freezes")
+            .into_iter()
+            .rev()
+            .chain(autos.into_iter().rev().map(|(_, _, p)| p))
+        {
+            match read_snapshot(&p) {
+                Ok(v) => return Ok(Some((p, v))),
+                Err(e) => warnings.push(format!("Skipping {e:#}")),
+            }
+        }
+        Ok(None)
     }
     fn legacy_paths(&self) -> Vec<PathBuf> {
         let mut paths: Vec<_> = self
@@ -105,7 +127,7 @@ impl Store {
     pub fn safe(&self, path: &Path) -> Result<PathBuf> {
         let canonical = path
             .canonicalize()
-            .context("snapshot file does not exist")?;
+            .with_context(|| format!("resolving snapshot {}", path.display()))?;
         for folder in ["freezes", "autosaves"] {
             if let Ok(dir) = self.path(folder).canonicalize()
                 && canonical.parent() == Some(&dir)
@@ -115,7 +137,10 @@ impl Store {
                 return Ok(canonical);
             }
         }
-        bail!("snapshot is not in freezes/ or autosaves/")
+        bail!(
+            "snapshot {} is not in freezes/ or autosaves/",
+            path.display()
+        )
     }
     pub fn initialize(&self) -> Result<()> {
         if self.path("freezes").is_dir() {
@@ -126,7 +151,8 @@ impl Store {
         let mut seen = HashSet::new();
         for path in legacy {
             fs::create_dir_all(self.path("legacy"))?;
-            fs::copy(&path, self.path("legacy").join(path.file_name().unwrap()))?;
+            let bytes = fs::read(&path)?;
+            write(&self.path("legacy").join(path.file_name().unwrap()), &bytes)?;
             if let Some(v) = load::<Value>(&path)
                 && let Some(saved) = v["saved"].as_str()
                 && seen.insert(v["windows"].to_string())
@@ -136,7 +162,7 @@ impl Store {
                     .path("autosaves")
                     .join(format!("{}.json", dt.format(STAMP)));
                 if !dest.exists() {
-                    fs::copy(&path, &dest)?;
+                    write(&dest, &bytes)?;
                 }
             }
             remove(&path)?;
@@ -248,7 +274,7 @@ impl Store {
     }
     pub fn select(&self, file: &Path) -> Result<()> {
         let file = self.safe(file)?;
-        anyhow::ensure!(load::<Snapshot>(&file).is_some(), "invalid snapshot");
+        read_snapshot(&file)?;
         self.put(
             "undo.json",
             &json!({"action":"use","prev":self.text("current")}),
@@ -314,6 +340,10 @@ pub fn thin(now: DateTime<Local>, times: &[DateTime<Local>], chosen: Option<usiz
     }
     keep.sort_unstable();
     keep
+}
+pub fn read_snapshot(p: &Path) -> Result<Snapshot> {
+    let bytes = fs::read(p).with_context(|| format!("reading snapshot {}", p.display()))?;
+    serde_json::from_slice(&bytes).with_context(|| format!("invalid snapshot {}", p.display()))
 }
 pub fn load<T: DeserializeOwned>(p: &Path) -> Option<T> {
     serde_json::from_slice(&fs::read(p).ok()?).ok()

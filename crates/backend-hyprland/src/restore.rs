@@ -314,6 +314,7 @@ impl Hyprland {
                 };
                 match found {
                     Ok(Some(c)) => {
+                        run.owned.pick(&c.address);
                         self.place(&c.address, Placement::Float(true))?;
                         if c.workspace != ws {
                             self.scope(ws, mon, cold && !has_unrelated)?;
@@ -434,16 +435,41 @@ impl Hyprland {
             verify.push((ws, w.known, fresh, mon, cold, missing));
         }
         self.park(run, &mut out.diagnostics)?;
-        for (ws, known, fresh, mon, cold, missing) in verify {
+        for (ws, known, fresh, mon, cold, mut missing) in verify {
+            let mut current = self.settle(ws)?;
+            let misplaced: Vec<_> = fresh
+                .iter()
+                .filter(|i| {
+                    current
+                        .iter()
+                        .any(|c| c.address == known[i] && c.workspace != ws)
+                })
+                .copied()
+                .collect();
+            for i in &misplaced {
+                let address = &known[i];
+                if let Err(e) = self
+                    .place(address, Placement::Float(true))
+                    .and_then(|()| self.place(address, Placement::Workspace(ws)))
+                {
+                    out.diagnostics
+                        .push(format!("ws{ws} placement retry: {e:#}"));
+                }
+            }
+            if !misplaced.is_empty() {
+                current = self.settle(ws)?;
+            }
             let desired: Vec<_> = known
                 .iter()
                 .map(|(i, a)| (a.as_str(), &saved[*i]))
                 .collect();
-            let current = self.settle(ws)?;
-            let mut diff = planner::verify_layout(ws, &desired, &current);
-            let retry = diff.retry(!fresh.is_empty(), cold, false);
-            let retried = retry != Retry::None;
-            if retried {
+            let retry = planner::verify_layout(ws, &desired, &current).retry(
+                !fresh.is_empty(),
+                cold,
+                false,
+            );
+            let retried = retry != Retry::None || !misplaced.is_empty();
+            if retry != Retry::None {
                 self.scope(ws, mon, false)?;
                 out.diagnostics
                     .push(format!("ws{ws} geometry mismatch: retrying once"));
@@ -459,10 +485,17 @@ impl Hyprland {
                     .collect();
                 if retry == Retry::Rebuild {
                     self.rebuild(ws, &known, &tiled)?;
-                } else {
-                    if self.fix_tree(ws, &known, &tiled)? {
-                        self.fit(ws, &known, &tiled)?;
-                    }
+                } else if self.fix_tree(ws, &known, &tiled)? {
+                    self.fit(ws, &known, &tiled)?;
+                } else if self
+                    .windows()?
+                    .iter()
+                    .filter(|w| w.workspace == ws && !w.floating)
+                    .all(|w| known.values().any(|a| *a == w.address))
+                {
+                    // A stuck incremental repair is only safe to rebuild when
+                    // the target has no unrelated tiles.
+                    self.rebuild(ws, &known, &tiled)?;
                 }
                 for &i in &fresh {
                     let e = &saved[i];
@@ -482,8 +515,22 @@ impl Hyprland {
                     }
                 }
                 self.park(run, &mut out.diagnostics)?;
-                diff = planner::verify_layout(ws, &desired, &self.settle(ws)?);
+                current = self.settle(ws)?;
             }
+            for &i in &fresh {
+                if !current
+                    .iter()
+                    .any(|w| w.address == known[&i] && w.workspace == ws)
+                {
+                    state.insert(i, "failed");
+                    missing += 1;
+                    out.diagnostics.push(format!(
+                        "ws{ws} {}: reopened window not mapped on target",
+                        label(&saved[i])
+                    ));
+                }
+            }
+            let diff = planner::verify_layout(ws, &desired, &current);
             if !diff.different.is_empty() || diff.extra_tiled > 0 || missing > 0 {
                 out.diagnostics.push(format!(
                     "ws{ws} layout off: {} differing, {} extra tiled, {missing} missing",
@@ -518,15 +565,24 @@ impl Hyprland {
             self.scope(first.workspace, mon.map(|m| m.name.as_str()), true)?;
             let mut seen: BTreeSet<_> = self.windows()?.into_iter().map(|w| w.address).collect();
             let mut found = Vec::new();
-            if let Some(argv) = &group.startup {
-                match apps::spawn_argv(argv) {
-                    Ok(pid) => run.owned.track(pid),
-                    Err(e) => log.push(format!("{} startup: {e:#}", first.class)),
-                }
-            }
+            let startup_pid =
+                group
+                    .startup
+                    .as_ref()
+                    .and_then(|argv| match apps::spawn_argv(argv) {
+                        Ok(pid) => {
+                            run.owned.track(pid);
+                            Some(pid)
+                        }
+                        Err(e) => {
+                            log.push(format!("{} startup: {e:#}", first.class));
+                            None
+                        }
+                    });
             let start = Instant::now();
             let mut changed = start;
-            while start.elapsed() < Duration::from_secs(25)
+            while let Some(pid) = startup_pid
+                && start.elapsed() < Duration::from_secs(25)
                 && changed.elapsed() < Duration::from_secs(5)
                 && found.len() < group.members.len()
             {
@@ -535,9 +591,8 @@ impl Hyprland {
                     .into_iter()
                     .filter(|c| c.class == first.class)
                 {
-                    if seen.insert(c.address.clone()) {
+                    if run.owned.belongs_to(&c, pid) && seen.insert(c.address.clone()) {
                         changed = Instant::now();
-                        run.owned.pick(&c.address);
                         found.push(c);
                     }
                 }
@@ -582,6 +637,7 @@ impl Hyprland {
             for (&i, j) in group.members.iter().zip(pairs) {
                 if let Some(j) = j {
                     let c = &found[j];
+                    run.owned.pick(&c.address);
                     self.place(&c.address, Placement::Float(true))?;
                     run.class_windows.insert(i, c.clone());
                 }
@@ -598,6 +654,7 @@ impl Hyprland {
         if pending.is_empty() {
             return Ok(());
         }
+        let reported = self.workspaces()?;
         let occupied: Vec<_> = current
             .iter()
             .filter(|w| {
@@ -609,6 +666,16 @@ impl Hyprland {
                         .any(|b| b.address == w.address && w.workspace == run.stage)
             })
             .map(|w| w.workspace)
+            .chain(
+                reported
+                    .into_iter()
+                    .filter(|ws| {
+                        // Mapped owned/parked clients can be ignored; any additional
+                        // compositor-reported occupants cannot be moved or co-located.
+                        ws.windows > current.iter().filter(|w| w.workspace == ws.id).count()
+                    })
+                    .map(|ws| ws.id),
+            )
             .chain(run.protected.iter().copied())
             .chain(
                 self.monitors()?

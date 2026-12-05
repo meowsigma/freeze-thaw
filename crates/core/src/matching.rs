@@ -132,8 +132,23 @@ pub fn pair(saved: &[Window], live: &[Window]) -> Vec<Option<usize>> {
             if browser && profiles_conflict(a, b) {
                 continue;
             }
-            if browser && !address && browser_title(&a.title) != browser_title(&b.title) {
-                continue;
+            if browser {
+                let title_a = browser_title(&a.title);
+                let title_b = browser_title(&b.title);
+                let same_process = address
+                    && pid
+                    && a.extra
+                        .get("proc_identity")
+                        .is_some_and(|v| b.extra.get("proc_identity") == Some(v));
+                let equal = |k| a.extra.get(k).is_some_and(|v| b.extra.get(k) == Some(v));
+                let exact_tabs = equal("browser_root")
+                    && equal("browser_profile")
+                    && equal("tabs")
+                    && equal("active");
+                if !same_process && (title_a != title_b || (generic_title(&title_a) && !exact_tabs))
+                {
+                    continue;
+                }
             }
             if a.class == "foot" && !(pid || same_title(a, b)) {
                 continue;
@@ -171,13 +186,53 @@ pub fn pair(saved: &[Window], live: &[Window]) -> Vec<Option<usize>> {
 
 #[cfg(test)]
 mod generic_title_tests {
-    use super::generic_title;
+    use super::{generic_title, pair};
+    use crate::model::Window;
+    use serde_json::json;
+    #[test]
+    fn generic_browser_titles_need_identity_or_exact_tabs() {
+        let mut saved = Window {
+            class: "brave-browser".into(),
+            title: "New Tab - Brave".into(),
+            pid: 42,
+            address: "0x123".into(),
+            ..Default::default()
+        };
+        let mut live = Window {
+            class: "brave".into(),
+            ..saved.clone()
+        };
+        saved
+            .extra
+            .insert("proc_identity".into(), json!("boot-a:42:123"));
+        live.extra
+            .insert("proc_identity".into(), json!("boot-b:42:123"));
+        assert_eq!(pair(&[saved.clone()], &[live.clone()]), [None]);
+        for w in [&mut saved, &mut live] {
+            w.extra.insert("browser_root".into(), json!("/synthetic"));
+            w.extra.insert("browser_profile".into(), json!("Default"));
+            w.extra.insert(
+                "tabs".into(),
+                json!(["chrome://newtab/", "https://example.test/one"]),
+            );
+            w.extra.insert("active".into(), json!(0));
+        }
+        assert_eq!(pair(&[saved.clone()], &[live.clone()]), [Some(0)]);
+        live.extra.insert(
+            "tabs".into(),
+            json!(["chrome://newtab/", "https://example.test/two"]),
+        );
+        assert_eq!(pair(&[saved.clone()], &[live.clone()]), [None]);
+        live.extra
+            .insert("proc_identity".into(), json!("boot-a:42:123"));
+        assert_eq!(pair(&[saved], &[live]), [Some(0)]);
+    }
     #[test]
     fn prompt_titles_are_generic() {
         assert!(generic_title("alice@laptop:~"));
         assert!(generic_title("bob@box:/srv/app"));
         assert!(generic_title("New Tab"));
-        assert!(!generic_title("Spend | Google AI Studio"));
+        assert!(!generic_title("Supply Counts | Example Dashboard"));
         assert!(!generic_title("mail me @ home: soon"));
     }
 }

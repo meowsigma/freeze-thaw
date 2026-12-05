@@ -67,15 +67,40 @@ impl Hyprland {
         self.ipc_timeout(request, Duration::from_secs(3))
     }
     fn ipc_timeout(&self, request: &str, timeout: Duration) -> Result<String> {
+        let deadline = Instant::now() + timeout;
+        let remaining = || -> Result<Option<Duration>> {
+            let left = deadline.saturating_duration_since(Instant::now());
+            ensure!(!left.is_zero(), "Hyprland IPC {request} deadline exceeded");
+            Ok(Some(left.max(Duration::from_micros(1))))
+        };
         let mut s = UnixStream::connect(&self.socket)
             .with_context(|| format!("connecting to {}", self.socket.display()))?;
-        let timeout = Some(timeout.max(Duration::from_micros(1)));
-        s.set_read_timeout(timeout)?;
-        s.set_write_timeout(timeout)?;
-        s.write_all(request.as_bytes())?;
-        let mut reply = String::new();
-        s.read_to_string(&mut reply)?;
-        Ok(reply)
+        let mut pending = request.as_bytes();
+        while !pending.is_empty() {
+            s.set_write_timeout(remaining()?)?;
+            let n = s
+                .write(pending)
+                .with_context(|| format!("writing Hyprland IPC {request}"))?;
+            ensure!(n > 0, "Hyprland IPC closed while writing {request}");
+            pending = &pending[n..];
+        }
+        let mut reply = vec![];
+        let mut buf = [0; 8192];
+        loop {
+            s.set_read_timeout(remaining()?)?;
+            let n = s
+                .read(&mut buf)
+                .with_context(|| format!("reading Hyprland IPC {request}"))?;
+            if n == 0 {
+                break;
+            }
+            ensure!(
+                reply.len() + n <= 32 * 1024 * 1024,
+                "oversize Hyprland IPC reply for {request}"
+            );
+            reply.extend_from_slice(&buf[..n]);
+        }
+        String::from_utf8(reply).context("Hyprland IPC returned invalid UTF-8")
     }
     pub(crate) fn query<T: DeserializeOwned>(&self, cmd: &str) -> Result<T> {
         serde_json::from_str(&self.ipc(&format!("j/{cmd}"))?)
@@ -144,13 +169,16 @@ impl Hyprland {
             &self.ipc_timeout("j/monitors", timeout)?,
         )?)
     }
-    pub fn status_inputs(&self) -> Result<(Vec<Window>, Vec<Monitor>)> {
+    pub fn status_inputs(
+        &self,
+        snapshot: Option<&mut freeze_thaw_core::model::Snapshot>,
+    ) -> Result<(Vec<Window>, Vec<Monitor>)> {
         let mut live: Vec<_> = self
             .windows()?
             .into_iter()
             .filter(freeze_thaw_core::model::tracked)
             .collect();
-        crate::browsers::add_identities(&mut live);
+        crate::browsers::matching_inputs(snapshot.map_or(&mut [], |s| &mut s.windows), &mut live);
         Ok((live, self.monitors()?))
     }
     pub(crate) fn shortcut(&self, addr: &str, key: &str) -> Result<()> {
