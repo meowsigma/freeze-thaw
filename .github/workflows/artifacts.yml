@@ -11,8 +11,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {os: ubuntu-24.04, target: x86_64-unknown-linux-gnu}
-          - {os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu}
+          - {os: ubuntu-24.04, target: x86_64-unknown-linux-musl}
+          - {os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl}
           - {os: macos-15-intel, target: x86_64-apple-darwin}
           - {os: macos-26, target: aarch64-apple-darwin}
           - {os: windows-latest, target: x86_64-pc-windows-msvc}
@@ -26,10 +26,34 @@ jobs:
         shell: bash
         run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target '${{ matrix.target }}'
       - name: Build release binary
+        env:
+          # Rust's musl targets ship a self-contained static CRT and LLD.
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
         run: cargo build --locked --release -p freeze-thaw --target ${{ matrix.target }}
       - name: Stage and hash assets (Unix)
         if: runner.os != 'Windows'
         run: sh tests/stage-unix.sh '${{ matrix.target }}' assets
+      - name: Verify staged Linux executable is static
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          asset='assets/freeze-thaw-${{ matrix.target }}'
+          readelf -lW "$asset" > "$RUNNER_TEMP/freeze-thaw-program-headers"
+          readelf -dW "$asset" > "$RUNNER_TEMP/freeze-thaw-dynamic-section"
+          if grep -E '\bINTERP\b' "$RUNNER_TEMP/freeze-thaw-program-headers" ||
+             grep -F '(NEEDED)' "$RUNNER_TEMP/freeze-thaw-dynamic-section"; then
+            printf '%s\n' 'Release binary has a dynamic loader or shared library dependency' >&2
+            exit 1
+          fi
+      - name: Run staged x86_64 executable on Debian 11
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        shell: bash
+        run: |
+          docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
+            --mount "type=bind,src=$PWD/assets/freeze-thaw-x86_64-unknown-linux-musl,dst=/freeze-thaw,readonly" \
+            debian:11 /freeze-thaw --version
       - name: Stage and hash assets (Windows)
         if: runner.os == 'Windows'
         shell: pwsh

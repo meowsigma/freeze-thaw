@@ -12,7 +12,7 @@ case $target in
     codesign -d --verbose=2 "$out/$asset" 2>&1 |
       grep -Fx 'Identifier=com.meowsigma.freeze-thaw'
     ;;
-  x86_64-unknown-linux-gnu) cp examples/systemd/freeze-thaw-* "$out/" ;;
+  x86_64-unknown-linux-musl) cp examples/systemd/freeze-thaw-* "$out/" ;;
 esac
 cd "$out"
 for file in "$asset" freeze-thaw-*.service freeze-thaw-*.timer; do

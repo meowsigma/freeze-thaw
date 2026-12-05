@@ -27,10 +27,10 @@ jobs:
           set -euo pipefail
           payloads=(
             freeze-thaw-aarch64-apple-darwin
-            freeze-thaw-aarch64-unknown-linux-gnu
+            freeze-thaw-aarch64-unknown-linux-musl
             freeze-thaw-x86_64-apple-darwin
             freeze-thaw-x86_64-pc-windows-msvc.exe
-            freeze-thaw-x86_64-unknown-linux-gnu
+            freeze-thaw-x86_64-unknown-linux-musl
             freeze-thaw-autosave.service
             freeze-thaw-autosave.timer
             freeze-thaw-login.service

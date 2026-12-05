@@ -33,7 +33,7 @@ jobs:
           mkdir "$work/with-jq" "$work/without-jq" "$work/tools"
           command -v jq
           # An allowlisted PATH also hides jq when the OS ships it in /usr/bin.
-          for tool in awk chmod curl getconf ln mkdir mktemp mv readlink rm sed sh touch uname; do
+          for tool in awk chmod curl ln mkdir mktemp mv readlink rm sed sh touch uname; do
             resolved=$(command -v "$tool")
             ln -s "$resolved" "$work/tools/$tool"
           done

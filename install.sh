@@ -51,13 +51,7 @@ main() {
     esac
     case $version in *[!a-zA-Z0-9._-]*) fail 'Invalid release tag' ;; esac
     case $os in
-        Linux)
-            suffix=unknown-linux-gnu
-            libc=$(getconf GNU_LIBC_VERSION 2>/dev/null || :)
-            if ! printf '%s\n' "$libc" | awk '$1 == "glibc" {split($2, v, "."); ok = v[1] > 2 || (v[1] == 2 && v[2] >= 39)} END {exit !ok}'; then
-                fail 'Linux release binaries require GNU libc 2.39 or newer (musl is not supported)'
-            fi
-            ;;
+        Linux) suffix=unknown-linux-musl ;;
         Darwin) suffix=apple-darwin ;;
         *) fail "Unsupported OS: $os" ;;
     esac
@@ -90,6 +84,9 @@ main() {
         case $tag in v?*) ;; *) fail 'Invalid tag in release metadata' ;; esac
         case $tag in *[!a-zA-Z0-9._-]*) fail 'Invalid tag in release metadata' ;; esac
         [ "$version" = latest ] || [ "$version" = "$tag" ] || fail 'Release metadata did not match the requested tag'
+        # The already-published v0.1.0 has only GNU Linux binaries. Keep
+        # its pinned remote installer path working without renaming old assets.
+        if [ "$os" = Linux ] && [ "$tag" = v0.1.0 ]; then asset=freeze-thaw-$arch-unknown-linux-gnu; fi
     fi
     stage "$asset"
     if [ "$systemd" = yes ]; then

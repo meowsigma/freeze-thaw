@@ -4,7 +4,7 @@ Freeze records open windows and their geometry. Thaw reopens missing windows and
 
 | Platform | Support |
 | --- | --- |
-| Linux, Hyprland 0.56+ with Lua and dwindle | Tested on Hyprland 0.56.2; x86_64 and arm64 prebuilt binaries require glibc 2.39+. |
+| Linux, Hyprland 0.56+ with Lua and dwindle | Tested on Hyprland 0.56.2; Static musl builds for x86_64 and arm64 do not require a host libc. |
 | Other Linux compositors and layouts | Not supported. |
 | Windows 10 (1703+) / 11 | Win32 backend built and CI-tested; desktop restore not yet tested on real hardware. x64 binaries only; Windows 11 ARM64 requires x64 emulation. Current desktop only. |
 | macOS | Intel and Apple Silicon builds and installer smoke tests in CI (macOS 15 Intel, macOS 26 ARM); desktop restore not yet tested on real hardware. Current Space only. |
@@ -13,20 +13,20 @@ Freeze records open windows and their geometry. Thaw reopens missing windows and
 
 ### Linux and macOS
 
-Replace `v0.1.0` in **both** places with the [release tag](https://github.com/meowsigma/freeze-thaw/releases) you want. Download and inspect the installer before you run it:
+Replace `vX.Y.Z` in **both** places with the [release tag](https://github.com/meowsigma/freeze-thaw/releases) you want. Download and inspect the installer before you run it:
 
 ```sh
-curl -fsSLo install.sh https://raw.githubusercontent.com/meowsigma/freeze-thaw/v0.1.0/install.sh
+curl -fsSLo install.sh https://raw.githubusercontent.com/meowsigma/freeze-thaw/vX.Y.Z/install.sh
 # Review install.sh before running it.
-sh ./install.sh --version v0.1.0
+sh ./install.sh --version vX.Y.Z
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
 The version flag alone pins assets, not the installer source. For a stricter source pin, use the independently verified **commit SHA** behind the release tag in the raw URL and keep the version flag set to the tag. Omitting the flag (and unsetting `FREEZE_THAW_VERSION`) intentionally tracks the latest release. The installer shipped after v0.1.0 compares each remote payload against the SHA-256 in GitHub’s tagged-release API metadata. `jq` is optional. If GitHub provides no digest, the script warns and falls back to the release’s weaker `.sha256` sidecar; v0.1.0 used `.sha256` sidecars. Both checks detect mismatched bytes, not compromise of the publisher. See provenance verification below.
 
-The installer writes to `~/.local/bin` without `sudo`. Add the `export` line to your shell startup file if needed. The optional `window-layout` compatibility symlink can shadow an older implementation elsewhere on `PATH`; it does not overwrite an existing file in the install directory. Prebuilt Linux binaries do not run on musl or older glibc. On Apple Silicon, a translated shell still selects the native arm64 asset.
+The installer writes to `~/.local/bin` without `sudo`. Add the `export` line to your shell startup file if needed. The optional `window-layout` compatibility symlink can shadow an older implementation elsewhere on `PATH`; it does not overwrite an existing file in the install directory. The static Linux builds can run on glibc- and musl-based distributions, subject to the Hyprland requirements and optional helpers below. The older `v0.1.0` tag still ships GNU binaries that require glibc 2.39+. On Apple Silicon, a translated shell still selects the native arm64 asset.
 
-On Linux, `sh ./install.sh --version v0.1.0 --systemd` installs the optional user units. It requires an active user manager and a desktop session that starts `graphical-session.target`. `sh ./install.sh --uninstall` removes managed files and leaves snapshots and your shell startup files alone.
+On Linux, `sh ./install.sh --version vX.Y.Z --systemd` installs the optional user units. It requires an active user manager and a desktop session that starts `graphical-session.target`. `sh ./install.sh --uninstall` removes managed files and leaves snapshots and your shell startup files alone.
 
 ### Windows
 
@@ -46,7 +46,7 @@ For releases built by the attesting workflow, download the asset without running
 
 ```sh
 tag=vX.Y.Z
-asset=freeze-thaw-x86_64-unknown-linux-gnu
+asset=freeze-thaw-x86_64-unknown-linux-musl
 curl -fsSLo "$asset" "https://github.com/meowsigma/freeze-thaw/releases/download/$tag/$asset"
 gh attestation verify "$asset" --repo meowsigma/freeze-thaw \
   --signer-workflow meowsigma/freeze-thaw/.github/workflows/release.yml \
