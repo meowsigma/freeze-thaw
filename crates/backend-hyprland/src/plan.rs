@@ -68,6 +68,7 @@ impl Hyprland {
             only,
             self.windows()?,
             self.monitors()?,
+            self.instance_signature(),
         ))
     }
 }
@@ -77,6 +78,7 @@ impl ThawPlan {
         only: &[i32],
         mut baseline: Vec<Window>,
         monitors: Vec<Monitor>,
+        instance: &str,
     ) -> Self {
         let mut saved: Vec<_> = snapshot
             .windows
@@ -86,7 +88,13 @@ impl ThawPlan {
             .collect();
         sort_windows(&mut saved);
         let mut matching = saved.clone();
-        browsers::matching_inputs(&mut matching, &mut baseline);
+        browsers::matching_inputs(
+            &mut matching,
+            &mut baseline,
+            &snapshot.saved,
+            snapshot.extra.get("hyprland_instance"),
+            instance,
+        );
         let live: Vec<_> = baseline
             .iter()
             .enumerate()
@@ -115,12 +123,14 @@ impl ThawPlan {
         let mut reasons = BTreeMap::new();
         let mut profiles = BTreeMap::new();
         let mut sessions = BTreeMap::new();
+        let mut databases = apps::DatabaseCopies::default();
         let mut pending_browser = BTreeMap::<_, Vec<_>>::new();
         let mut pending_cold = BTreeMap::<_, Vec<_>>::new();
         for (n, e) in saved.iter().enumerate() {
             let key = apps::normalize_argv(e.cmd.clone().unwrap_or_default());
             if e.class == "foot"
-                && let Some(session) = apps::resume_info(e.shell_cmd.as_deref().unwrap_or_default())
+                && let Some(session) =
+                    apps::resume_info(e.shell_cmd.as_deref().unwrap_or_default(), &mut databases)
             {
                 sessions.insert(n, session);
             }

@@ -126,26 +126,32 @@ pub fn pair(saved: &[Window], live: &[Window]) -> Vec<Option<usize>> {
             if class_key(&a.class) != class_key(&b.class) {
                 continue;
             }
-            let address = !a.address.is_empty() && a.address == b.address;
-            let pid = a.pid != 0 && a.pid == b.pid;
             let browser = browser_family(a).is_some() || a.extra.contains_key("browser_root");
-            if browser && profiles_conflict(a, b) {
-                continue;
-            }
+            let session = a
+                .extra
+                .get("hyprland_instance")
+                .zip(b.extra.get("hyprland_instance"));
+            let comparable = !browser || session.is_none_or(|(a, b)| a == b);
+            let address = comparable && !a.address.is_empty() && a.address == b.address;
+            let pid = comparable && a.pid != 0 && a.pid == b.pid;
             if browser {
                 let title_a = browser_title(&a.title);
                 let title_b = browser_title(&b.title);
                 let same_process = address
                     && pid
-                    && a.extra
-                        .get("proc_identity")
-                        .is_some_and(|v| b.extra.get("proc_identity") == Some(v));
+                    && (session.is_some()
+                        || a.extra
+                            .get("proc_identity")
+                            .is_some_and(|v| b.extra.get("proc_identity") == Some(v)));
                 let equal = |k| a.extra.get(k).is_some_and(|v| b.extra.get(k) == Some(v));
                 let exact_tabs = equal("browser_root")
                     && equal("browser_profile")
                     && equal("tabs")
                     && equal("active");
-                if !same_process && (title_a != title_b || (generic_title(&title_a) && !exact_tabs))
+                if !same_process
+                    && (profiles_conflict(a, b)
+                        || title_a != title_b
+                        || (generic_title(&title_a) && !exact_tabs))
                 {
                     continue;
                 }

@@ -23,8 +23,10 @@ class LinuxCore(unittest.TestCase):
         self.freezes.mkdir(parents=True)
         self.tools = self.root / 'bin'
         self.tools.mkdir()
+        scratch = self.root / 'scratch'
+        scratch.mkdir()
         self.env = dict(os.environ, HOME=str(self.root), XDG_CONFIG_HOME=str(self.root / 'config'),
-                        HERMES_HOME=str(self.root / 'hermes'), PATH=str(self.tools),
+                        HERMES_HOME=str(self.root / 'hermes'), PATH=str(self.tools), TMPDIR=str(scratch),
                         HYPRLAND_INSTANCE_SIGNATURE='test', XDG_RUNTIME_DIR=str(self.root))
         path = self.root / 'hypr/test/.socket.sock'
         path.parent.mkdir(parents=True)
@@ -93,6 +95,38 @@ class LinuxCore(unittest.TestCase):
         self.assertEqual((status['missing'], login.strip(), offered['pending']),
                          (1, 'offered a thaw', True))
 
+    def test_browser_tab_change_preserves_same_session_and_legacy_identity(self):
+        # Current PID and an unchanged synthetic compositor address, but a new tab title.
+        if getconf := shutil.which('getconf'):
+            (self.tools / 'getconf').symlink_to(getconf)
+        path = self.freeze(class_='chromium', title='Saved tab - Chromium', pid=os.getpid(),
+                           address='0x123', cmd=['chromium'])
+        marker = self.tools / 'chromium'
+        marker.write_text('#!/bin/sh\nexit 1\n')
+        marker.chmod(0o700)
+        self.reply[b'j/clients'] = [{'class': 'chromium', 'title': 'Switched tab - Chromium',
+                                     'floating': False, 'at': [0, 0], 'size': [300, 300],
+                                     'workspace': {'id': 2}, 'monitor': 0, 'pid': os.getpid(),
+                                     'address': '0x123', 'mapped': True}]
+        from datetime import datetime, timedelta
+        snapshot = json.loads(path.read_text())
+        for saved, signature, expected in (
+            (datetime.now() - timedelta(days=1), 'test', 'already_open'),
+            (datetime.now() + timedelta(seconds=2), None, 'already_open'),
+            (datetime.now() - timedelta(days=1), None, 'will_relaunch'),
+            (datetime.now() + timedelta(seconds=2), 'other-session', 'will_relaunch'),
+        ):
+            with self.subTest(signature=signature, expected=expected):
+                snapshot['saved'] = saved.strftime('%Y-%m-%d %H:%M:%S')
+                if signature is None:
+                    snapshot.pop('hyprland_instance', None)
+                else:
+                    snapshot['hyprland_instance'] = signature
+                path.write_text(json.dumps(snapshot))
+                self.assertEqual(self.preview()['windows'][0]['action'], expected)
+                status = json.loads(self.cli('status').stdout)
+                self.assertEqual(status['missing'], int(expected == 'will_relaunch'))
+
     def test_corrupt_newest_is_skipped_in_status_and_preview(self):
         old = self.freeze()
         corrupt = self.freezes / '20260102-000000.json'
@@ -134,8 +168,9 @@ class LinuxCore(unittest.TestCase):
         before = manifest()
         row = self.preview()['windows'][0]['session']
         self.assertTrue(manifest() == before, 'preview changed file contents, mtime, or names')
-        self.assertIsNone(row['found'])
-        self.assertIn('WAL', row['warning'])
+        self.assertEqual(list(Path(self.env['TMPDIR']).iterdir()), [], 'private database copy leaked')
+        self.assertTrue(row['found'])
+        self.assertNotIn('warning', row)
 
     def test_sqlite_unavailable_is_not_session_missing(self):
         db = self.db()

@@ -216,7 +216,7 @@ mod platform {
             saved: now.format("%F %T").to_string(),
             name: name.filter(|n| !n.is_empty()),
             windows: h.capture(&s.root, ws)?,
-            extra: Default::default(),
+            extra: [("hyprland_instance".into(), json!(h.instance_signature()))].into(),
         })
     }
     pub fn preview(s: &Store, path: Option<&Path>, ws: &[i32], json_out: bool) -> Result<()> {

@@ -1,6 +1,6 @@
 use crate::{
     Hyprland,
-    apps::{argv, home, normalize_argv, parent_pid, proc, spawn, valid_proc_key},
+    apps::{ProcessClock, argv, home, normalize_argv, parent_pid, proc, spawn, valid_proc_key},
 };
 use anyhow::{Result, ensure};
 use freeze_thaw_core::{
@@ -116,9 +116,60 @@ fn attach_profile(w: &mut Window, p: &Profile) {
         w.extra.insert("browser_profile".into(), json!(name));
     }
 }
-pub(crate) fn matching_inputs(saved: &mut [Window], live: &mut [Window]) {
+pub(crate) fn matching_inputs(
+    saved: &mut [Window],
+    live: &mut [Window],
+    saved_at: &str,
+    saved_instance: Option<&Value>,
+    live_instance: &str,
+) {
+    use chrono::{Local, NaiveDateTime, TimeZone};
+    const INSTANCE: &str = "hyprland_instance";
     add_saved_identities(saved);
     add_identities(live);
+    let live_instance = json!(live_instance);
+    for w in live.iter_mut() {
+        w.extra.insert(INSTANCE.into(), live_instance.clone());
+    }
+    let saved_instance = saved_instance.filter(|v| v.as_str().is_some_and(|s| !s.is_empty()));
+    let saved_epoch = NaiveDateTime::parse_from_str(saved_at, "%F %T")
+        .ok()
+        .and_then(|stamp| Local.from_local_datetime(&stamp).earliest())
+        .map(|t| t.timestamp());
+    let clock = std::cell::OnceCell::new();
+    for w in saved {
+        w.extra.remove(INSTANCE);
+        if let Some(instance) = saved_instance {
+            w.extra.insert(INSTANCE.into(), instance.clone());
+        } else if w.extra.contains_key("browser_root")
+            && w.pid != 0
+            && !w.address.is_empty()
+            && let Some(key) = live
+                .iter()
+                .find(|c| c.pid == w.pid && c.address == w.address)
+                .and_then(|c| c.extra.get("proc_identity"))
+                .and_then(Value::as_str)
+            && let Some(epoch) = saved_epoch
+        {
+            if w.extra
+                .get("proc_identity")
+                .and_then(Value::as_str)
+                .is_none_or(|saved| saved == key)
+                && clock
+                    .get_or_init(ProcessClock::load)
+                    .as_ref()
+                    .is_some_and(|c| c.predates(key, epoch))
+            {
+                w.extra.insert(INSTANCE.into(), live_instance.clone());
+            } else {
+                // Do not fall through to matching by the boot/PID key if the
+                // legacy timestamp says this process did not yet exist.
+                w.extra.remove("proc_identity");
+            }
+        } else {
+            w.extra.remove("proc_identity");
+        }
+    }
 }
 fn add_saved_identities(wins: &mut [Window]) {
     for w in wins {

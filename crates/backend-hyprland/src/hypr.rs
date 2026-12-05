@@ -63,6 +63,14 @@ impl Hyprland {
         };
         Ok(Self { socket })
     }
+    pub fn instance_signature(&self) -> &str {
+        // Use the actual selected socket, including when no signature was exported.
+        self.socket
+            .parent()
+            .and_then(Path::file_name)
+            .and_then(|s| s.to_str())
+            .unwrap_or_default()
+    }
     fn ipc(&self, request: &str) -> Result<String> {
         self.ipc_timeout(request, Duration::from_secs(3))
     }
@@ -178,7 +186,15 @@ impl Hyprland {
             .into_iter()
             .filter(freeze_thaw_core::model::tracked)
             .collect();
-        crate::browsers::matching_inputs(snapshot.map_or(&mut [], |s| &mut s.windows), &mut live);
+        if let Some(snap) = snapshot {
+            crate::browsers::matching_inputs(
+                &mut snap.windows,
+                &mut live,
+                &snap.saved,
+                snap.extra.get("hyprland_instance"),
+                self.instance_signature(),
+            );
+        }
         Ok((live, self.monitors()?))
     }
     pub(crate) fn shortcut(&self, addr: &str, key: &str) -> Result<()> {
