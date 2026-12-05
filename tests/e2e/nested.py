@@ -3,13 +3,13 @@ import json, os, pathlib as pl, signal, subprocess as sp, tempfile, time, traceb
 P=pl.Path
 os.umask(0o077)
 S=P(os.environ['TMPDIR']).resolve()
-for required in (S/'wl-weston/usr/bin/weston', S/'wl-weston-compat.so'):
-    if not required.is_file():
-        raise SystemExit(f'nested compositor prerequisite missing: {required}')
+required=S/'wl-weston/usr/bin/weston'
+if not required.is_file():
+    raise SystemExit(f'nested compositor prerequisite missing: {required}')
 root=P(tempfile.mkdtemp(prefix='wl-reboot-',dir=S)); print('evidence',root,flush=True)
 rt=root/'runtime'; rt.mkdir(mode=0o700)
 # Use short runtime name for Wayland and Hyprland UNIX sockets.
-short=P('/run/user')/str(os.getuid())/('wlt-'+str(os.getpid())); short.symlink_to(rt)
+short=P('/run/user')/str(os.getuid())/('wt'+format(os.getpid(),'x')); short.symlink_to(rt)
 assert short.resolve().is_relative_to(S)
 base=dict(os.environ)
 for k in ['DISPLAY','WAYLAND_DISPLAY','HYPRLAND_INSTANCE_SIGNATURE','DBUS_SESSION_BUS_ADDRESS','NOTIFY_SOCKET','WAYLAND_SOCKET','CHROME_DESKTOP','LD_PRELOAD','CHROME_USER_DATA_DIR','CHROME_CONFIG_HOME','HERMES_HOME'] : base.pop(k,None)
@@ -113,7 +113,9 @@ def arrange(ws,wins):
     time.sleep(.3)
 def boot(seq, initial=None):
     global env,hypr
-    e=dict(base,WAYLAND_DISPLAY=socket,LD_PRELOAD=str(S/'wl-weston-compat.so'))
+    e=dict(base,WAYLAND_DISPLAY=socket)
+    if (compat := S/'wl-weston-compat.so').is_file():
+        e['LD_PRELOAD']=str(compat)
     hypr=proc(['Hyprland','--config',str(conf)],e,root/f'hypr-{seq}.log')
     def instance():
         for i in json.loads(run(['hyprctl','instances','-j'],base)):
