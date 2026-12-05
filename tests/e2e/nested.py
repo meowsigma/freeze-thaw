@@ -2,7 +2,11 @@
 import json, os, pathlib as pl, signal, subprocess as sp, tempfile, time, traceback, sys, shutil, shlex
 P=pl.Path
 os.umask(0o077)
-S=P(os.environ['TMPDIR']).resolve(); root=P(tempfile.mkdtemp(prefix='wl-reboot-',dir=S)); print('evidence',root,flush=True)
+S=P(os.environ['TMPDIR']).resolve()
+for required in (S/'wl-weston/usr/bin/weston', S/'wl-weston-compat.so'):
+    if not required.is_file():
+        raise SystemExit(f'nested compositor prerequisite missing: {required}')
+root=P(tempfile.mkdtemp(prefix='wl-reboot-',dir=S)); print('evidence',root,flush=True)
 rt=root/'runtime'; rt.mkdir(mode=0o700)
 # Use short runtime name for Wayland and Hyprland UNIX sockets.
 short=P('/run/user')/str(os.getuid())/('wlt-'+str(os.getpid())); short.symlink_to(rt)
@@ -147,6 +151,9 @@ def case(mode,number):
         for idx in range(x+2):
             f=loc/f'{key}-tab-{idx}.html'; f.write_text(f'<!doctype html><title>{key}-tab-{idx}</title>'); pages[key].append(f.as_uri())
     active={'b2':1,'b3':2,'c3':1}
+    if mode=='duplicates':
+        pages['b3']=pages['b2']
+        active['b3']=active['b2']
     def check_tabs(snapshot):
         return all(any(e.get('tabs')==urls and e.get('active')==active[key] and e['workspace']==int(key[-1]) and e.get('browser_root')==str(loc/('profile-b' if key[0]=='b' else 'profile-c')) for e in snapshot) for key,urls in pages.items())
     def capture():
@@ -168,10 +175,11 @@ def case(mode,number):
                         pref.parent.mkdir(parents=True); pref.write_text(json.dumps({'session':{'restore_on_startup':1 if mode!='off' else 5}}))
                         flags[aspect]=[chrome,f'--user-data-dir={profile}','--remote-debugging-port=0','--ozone-platform=wayland','--no-first-run','--no-default-browser-check','--disable-gpu','--disable-breakpad','--disable-crash-reporter','--disable-background-networking','--disable-component-update']
                     p=proc(flags[aspect]+['--new-window',*pages[key]],d,loc/'apps.log')
-                    c=wait(lambda:next((c for c in rows() if c['title'].startswith(key+'-tab-0 - ')),None))
+                    tab_key='b2' if mode=='duplicates' and key=='b3' else key
+                    c=wait(lambda:next((c for c in rows() if c['workspace']['id']==ws and c['title'].startswith(tab_key+'-tab-0 - ')),None))
                     assert browser_profile(c['pid']) == str(profile) and c['class'] in ('chromium','chromium-browser'), c
                     old_pids.add(c['pid'])
-                    choose_browser_tab(c['address'],active[key],len(pages[key])); wait(lambda:any(c['title'].startswith(f'{key}-tab-{active[key]} - ') for c in rows()))
+                    choose_browser_tab(c['address'],active[key],len(pages[key])); wait(lambda:any(r['address']==c['address'] and r['title'].startswith(f'{tab_key}-tab-{active[key]} - ') for r in rows()))
                 assert c['workspace']['id']==ws, c
                 launch_pids[key]=c['address']; x,y,w,h=shape; wins.append((c['address'],dict(at=[x+(ws-1)*1920,y],size=[w,h],floating=False)))
             arrange(ws,wins)
@@ -215,6 +223,8 @@ def case(mode,number):
             if c['class']=='foot':
                 arg=cmdline(c['pid']).decode().replace('\0',' ')
                 return next((k for k in launch_pids if k.startswith('f') and f'{loc}/{k}' in arg),'unknown-foot')
+            if mode=='duplicates' and c['title'].startswith('b2-tab-'):
+                return 'b'+str(c['workspace']['id'])
             return next((key for key in pages if c['title'].startswith(key+'-tab-')), c['title'])
         actual={identify(c):positions(c) for c in now if c['workspace']['id']!=stray_ws}; stray=[c for c in now if c['workspace']['id']==stray_ws]
         try:tabs=bool(wait(lambda:check_tabs(capture()),12))
@@ -389,6 +399,36 @@ SUITES=[
 ]
 
 
+def overflow():
+    loc=root/'overflow'; loc.mkdir()
+    d=dict(env,XDG_STATE_HOME=str(loc/'state'))
+    data=loc/'state/window-layout'
+    title='wanted-'+loc.name
+    app='wl-overflow'
+    def command(name):
+        return ['foot', '--app-id='+app, '--title='+name, 'sh', '-c', f'sleep 600; : {loc}/{name}']
+    launcher=loc/'launch'
+    launcher.write_text('#!/bin/sh\n'+''.join(shlex.join(command(name))+' &\n' for name in (title,'overflow-a','overflow-b'))+'wait\n')
+    launcher.chmod(0o700)
+    try:
+        show_workspace(2,output_names[2])
+        seed=proc(command(title),d,loc/'apps.log')
+        wait(lambda:any(c['pid']==seed.pid and c['workspace']['id']==2 for c in rows()))
+        call([str(script),'freeze','--quiet'],d)
+        freeze,=(data/'freezes').glob('*.json')
+        snap=readj(freeze)
+        snap['windows'][0]['cmd']=[str(launcher)]
+        freeze.write_text(json.dumps(snap))
+        stop_child(seed,str(loc)); wait(lambda:not rows())
+        call([str(script),'thaw'],d)
+        result={c['title']:c['workspace']['id'] for c in rows() if c['class']==app}
+        assert result=={title:2,'overflow-a':6,'overflow-b':6},result
+        assert readj(data/'last-thaw.json')['strays']==[dict(workspace=6,count=2)]
+        print('overflow: assigned one; parked two',flush=True)
+    finally:
+        reap(loc)
+
+
 def sample_thaw(argv, env, loc, snapshot, retained, label):
     guard(env)
     assert retained, 'fixture must have at least one already-correct tile'
@@ -530,15 +570,17 @@ def compatibility():
 
 socket='wl-parent-'+str(os.getpid()); w=S/'wl-weston/usr'; ww=w/'lib/libweston-15'
 names=['headless-backend.so','gl-renderer.so','vulkan-renderer.so']; we=dict(base,WESTON_MODULE_MAP=';'.join(f'{n}={ww/n}' for n in names),LD_LIBRARY_PATH=f'{w}/lib/weston:{w}/lib')
-west=proc([str(w/'bin/weston'),'--no-config','--backend=headless','--renderer=gl','--fake-seat',f'--shell={w}/lib/weston/kiosk-shell.so','--width=1920','--height=1080',f'--socket={socket}'],we,root/'weston.log');hypr=None
+west=hypr=None
 try:
+    west=proc([str(w/'bin/weston'),'--no-config','--backend=headless','--renderer=gl','--fake-seat',f'--shell={w}/lib/weston/kiosk-shell.so','--width=1920','--height=1080',f'--socket={socket}'],we,root/'weston.log')
     wait(lambda:(rt/socket).is_socket());boot('initial')
     cases=[(a,i) for i in range(1,4) for a in ['on','off']]+[('legacy',1)]
-    if sys.argv[1:] and sys.argv[1] in ('parity','late','cap','ws5','compat'):
+    if sys.argv[1:] and sys.argv[1] in ('parity','late','cap','ws5','compat','overflow'):
         for index,mode in enumerate(sys.argv[1:]):
             if index: end_hypr(); boot('reset-'+mode)
             if mode=='ws5': ws5_scenarios()
             elif mode=='compat': compatibility()
+            elif mode=='overflow': overflow()
             else: feature(mode)
             assert not rows(),rows()
         cases=[]
@@ -554,7 +596,8 @@ finally:
     try:
         if hypr and hypr.poll() is None:end_hypr()
     finally:
-        try: stop_child(west,'--socket='+socket)
+        try:
+            if west: stop_child(west,'--socket='+socket)
         finally: short.unlink()
     if raw:=os.environ.get('WL_EVIDENCE_DIR'):
         durable=P(raw).resolve()/root.name
@@ -563,4 +606,4 @@ finally:
             if file.is_file() and not file.is_symlink() and file.suffix in {'.log','.jsonl'} and not file.is_relative_to(rt):
                 target=durable/file.relative_to(root);target.parent.mkdir(parents=True,exist_ok=True);shutil.copy2(file,target)
         print('durable logs',durable,flush=True)
-    print('compositors stopped', west.poll(), hypr.poll() if hypr else None,flush=True)
+    print('compositors stopped', west.poll() if west else None, hypr.poll() if hypr else None,flush=True)

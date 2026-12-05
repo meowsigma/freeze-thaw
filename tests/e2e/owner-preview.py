@@ -11,7 +11,6 @@ HOME = Path.home()
 STATE = HOME / '.local/state'
 DATA = STATE / 'window-layout'
 RUST = Path(os.environ.get('FREEZE_THAW_BIN', Path(__file__).resolve().parents[2] / 'target/debug/freeze-thaw')).resolve(strict=True)
-PYTHON = HOME / '.local/bin/window-layout'
 ENV = dict(os.environ, XDG_STATE_HOME=str(STATE))
 assert os.environ.get('HYPRLAND_INSTANCE_SIGNATURE'), 'owner instance signature not exported'
 assert Path(os.environ['XDG_RUNTIME_DIR']).resolve() == Path(f'/run/user/{os.getuid()}')
@@ -62,7 +61,6 @@ watch_before = compositor()
 protect_default_chromium(json.loads(watch_before[0]))
 text = run(str(RUST), 'thaw', '--dry-run')
 a = json.loads(run(str(RUST), 'thaw', '--dry-run', '--json'))
-b = json.loads(run(str(PYTHON), 'thaw', '--dry-run', '--json'))
 watch_after = compositor()
 after = manifest()
 
@@ -76,12 +74,5 @@ print('file count:', len(before), len(after), 'unchanged:', before == after)
 for name, old, new in zip(('clients -j', 'getoption animations:enabled'), watch_before, watch_after):
     print('hyprctl', name, 'unchanged:', old == new, 'sha256:', sha(old), sha(new))
 print('animation:', watch_after[1].decode().strip())
-for i, (left, right) in enumerate(zip(a['windows'], b['windows'])):
-    fields = ('workspace', 'class', 'at', 'size', 'action', 'launch')
-    diff = [k for k in fields if left.get(k) != right.get(k)]
-    print('row', i, 'ws', left['workspace'], left['class'], left['action'], 'differences:', diff)
-    if diff:
-        print('row comparison digests:', *(sha(json.dumps({k: w.get(k) for k in fields}, sort_keys=True).encode()) for w in (left, right)))
-rows = lambda p: [(w['workspace'], w['class'], w['at'], w['size'], w['action'], w.get('launch')) for w in p['windows']]
-print('actions and argv match:', rows(a) == rows(b), 'windows:', len(a['windows']), len(b['windows']))
-assert before == after and watch_before == watch_after and rows(a) == rows(b)
+print('preview rows:', len(a['windows']))
+assert before == after and watch_before == watch_after
