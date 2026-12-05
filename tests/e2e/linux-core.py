@@ -155,22 +155,61 @@ class LinuxCore(unittest.TestCase):
         db.parent.mkdir()
         return db
 
+    def use_sqlite(self, db, mode):
+        sqlite = self.tools / 'sqlite3'
+        # Inspect the actual argv and scratch tree while SQLite is running,
+        # so a transient copy cannot escape the post-run manifest check.
+        import shlex
+        uri = db.as_uri().replace('file://', 'file:', 1) + mode
+        scratch = shlex.quote(self.env['TMPDIR'])
+        binary = shlex.quote(shutil.which('sqlite3'))
+        sqlite.write_text(f"""#!/bin/sh
+for p in {scratch}/*; do [ -e "$p" ] && exit 91; done
+for arg do [ "$arg" = {shlex.quote(uri)} ] && exec {binary} "$@"; done
+exit 92
+""")
+        sqlite.chmod(0o700)
+
     @unittest.skipUnless(shutil.which('sqlite3'), 'requires sqlite3')
-    def test_preview_never_creates_sqlite_shared_memory(self):
-        (self.tools / 'sqlite3').symlink_to(shutil.which('sqlite3'))
+    def test_preview_without_sidecars_uses_live_immutable_db(self):
+        db = self.db()
+        with sqlite3.connect(db) as conn:
+            conn.executescript("CREATE TABLE sessions(id PRIMARY KEY); INSERT INTO sessions VALUES ('test_sid');")
+        self.use_sqlite(db, '?mode=ro&immutable=1')
+        before = {p.name: (p.read_bytes(), p.stat().st_mtime_ns) for p in db.parent.iterdir()}
+        self.assertTrue(self.preview()['windows'][0]['session']['found'])
+        self.assertEqual(before, {p.name: (p.read_bytes(), p.stat().st_mtime_ns) for p in db.parent.iterdir()})
+        self.assertEqual(list(Path(self.env['TMPDIR']).iterdir()), [])
+
+    @unittest.skipUnless(shutil.which('sqlite3'), 'requires sqlite3')
+    def test_preview_resolves_uncheckpointed_wal_without_a_temp_copy(self):
         db = self.db()
         conn = sqlite3.connect(db)
         self.addCleanup(conn.close)
         conn.execute('PRAGMA journal_mode=WAL')
-        conn.executescript("CREATE TABLE sessions(id); INSERT INTO sessions VALUES ('test_sid');")
-        Path(str(db) + '-shm').unlink()
-        manifest = lambda: {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in self.root.rglob('*') if p.is_file()}
-        before = manifest()
+        conn.executescript("CREATE TABLE sessions(id PRIMARY KEY); INSERT INTO sessions VALUES ('test_sid');")
+        self.use_sqlite(db, '?mode=ro')
+        before = {p.name: p.stat().st_ino for p in db.parent.iterdir()}
+        self.assertEqual(set(before), {'state.db', 'state.db-shm', 'state.db-wal'})
         row = self.preview()['windows'][0]['session']
-        self.assertTrue(manifest() == before, 'preview changed file contents, mtime, or names')
-        self.assertEqual(list(Path(self.env['TMPDIR']).iterdir()), [], 'private database copy leaked')
-        self.assertTrue(row['found'])
-        self.assertNotIn('warning', row)
+        self.assertTrue(row['found'], row)
+        self.assertEqual(before, {p.name: p.stat().st_ino for p in db.parent.iterdir()})
+        self.assertEqual(list(Path(self.env['TMPDIR']).iterdir()), [])
+
+    @unittest.skipUnless(shutil.which('sqlite3'), 'requires sqlite3')
+    def test_wal_without_shm_does_not_create_shared_memory(self):
+        db = self.db()
+        conn = sqlite3.connect(db)
+        self.addCleanup(conn.close)
+        conn.execute('PRAGMA journal_mode=WAL')
+        conn.executescript("CREATE TABLE sessions(id PRIMARY KEY); INSERT INTO sessions VALUES ('test_sid');")
+        Path(str(db) + '-shm').unlink()
+        self.use_sqlite(db, '?mode=ro&immutable=1')
+        row = self.preview()['windows'][0]['session']
+        self.assertIsNone(row['found'], row)
+        self.assertIn('WAL/SHM', row['warning'])
+        self.assertEqual({p.name for p in db.parent.iterdir()}, {'state.db', 'state.db-wal'})
+        self.assertEqual(list(Path(self.env['TMPDIR']).iterdir()), [])
 
     def test_sqlite_unavailable_is_not_session_missing(self):
         db = self.db()

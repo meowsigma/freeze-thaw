@@ -123,14 +123,12 @@ impl ThawPlan {
         let mut reasons = BTreeMap::new();
         let mut profiles = BTreeMap::new();
         let mut sessions = BTreeMap::new();
-        let mut databases = apps::DatabaseCopies::default();
         let mut pending_browser = BTreeMap::<_, Vec<_>>::new();
         let mut pending_cold = BTreeMap::<_, Vec<_>>::new();
         for (n, e) in saved.iter().enumerate() {
             let key = apps::normalize_argv(e.cmd.clone().unwrap_or_default());
             if e.class == "foot"
-                && let Some(session) =
-                    apps::resume_info(e.shell_cmd.as_deref().unwrap_or_default(), &mut databases)
+                && let Some(session) = apps::resume_info(e.shell_cmd.as_deref().unwrap_or_default())
             {
                 sessions.insert(n, session);
             }

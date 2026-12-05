@@ -72,17 +72,28 @@ fn agy(pid: u32) -> Option<String> {
                 .then(|| s.to_owned())
         })
 }
-fn hermes(title: &str, databases: &mut DatabaseCopies) -> Option<String> {
+fn hermes(title: &str) -> Option<String> {
     let (_, title) = title.split_once(char::is_whitespace)?;
     let (title, _) = title.split_once(" ·")?;
     let title = title.trim().trim_end_matches('…');
     let title = title.replace('\'', "''");
     let prefix = title.replace(['%', '_'], "");
+    if prefix.is_empty() {
+        return None;
+    }
+    // The exact title uses Hermes' title index. The fallback only searches a
+    // bounded recent set and the first 32 indexed messages of each session.
     let sql = format!(
-        "SELECT id FROM (SELECT id, 0 AS priority, started_at AS stamp FROM sessions WHERE title = '{title}' UNION ALL SELECT id, 1, started_at FROM sessions WHERE title LIKE '{prefix}%' UNION ALL SELECT s.id, 2, s.started_at FROM sessions s WHERE (SELECT m.content FROM messages m WHERE m.session_id=s.id AND m.role='user' ORDER BY m.id LIMIT 1) LIKE '{prefix}%') ORDER BY priority, stamp DESC LIMIT 1;"
+        "SELECT coalesce(
+          (SELECT id FROM sessions WHERE title = '{title}' ORDER BY started_at DESC LIMIT 1),
+          (WITH recent AS MATERIALIZED (SELECT id,title,started_at FROM sessions ORDER BY started_at DESC LIMIT 128),
+                matched AS (SELECT r.id, r.started_at, CASE WHEN r.title LIKE '{prefix}%' THEN 0 ELSE 1 END AS rank
+                 FROM recent r WHERE r.title LIKE '{prefix}%' OR
+                  (SELECT content FROM (SELECT content,role FROM messages WHERE session_id=r.id ORDER BY id LIMIT 32)
+                   WHERE role='user' LIMIT 1) LIKE '{prefix}%')
+           SELECT id FROM matched ORDER BY rank,started_at DESC LIMIT 1));"
     );
-    databases
-        .query(&home().join(".hermes/state.db"), &sql)
+    readonly_sqlite(&home().join(".hermes/state.db"), &sql)
         .ok()
         .flatten()
         .filter(|sid| {
@@ -162,7 +173,6 @@ pub(crate) fn capture(h: &Hyprland, state: &Path, scope: &[i32]) -> Result<Vec<W
     let cache_path = state.join("sessions-cache.json");
     let mut cache: HashMap<String, String> = load(&cache_path).unwrap_or_default();
     let mut seen = HashSet::new();
-    let mut databases = DatabaseCopies::default();
     for w in &mut wins {
         w.monitor_name = monitors
             .iter()
@@ -201,7 +211,7 @@ pub(crate) fn capture(h: &Hyprland, state: &Path, scope: &[i32]) -> Result<Vec<W
                     } else if let Some(id) = if kind == "agy" {
                         agy(child)
                     } else {
-                        hermes(&w.title, &mut databases)
+                        hermes(&w.title)
                     } {
                         let cmd = format!("{kind} --resume {id}");
                         cache.insert(k, cmd.clone());
@@ -321,126 +331,61 @@ fn resume_fields(cmd: &str) -> Option<(String, String, Option<String>)> {
         flag("--profile").or_else(|| flag("-p")).map(str::to_owned),
     ))
 }
-#[derive(Default)]
-pub(crate) struct DatabaseCopies {
-    dbs: HashMap<PathBuf, std::result::Result<Option<PrivateDb>, String>>,
-}
-impl DatabaseCopies {
-    fn query(&mut self, db: &Path, sql: &str) -> Result<Option<String>> {
-        let copy = self
-            .dbs
-            .entry(db.to_owned())
-            .or_insert_with(|| copy_database(db).map_err(|e| format!("{e:#}")));
-        match copy {
-            Ok(Some(copy)) => readonly_sqlite(&copy.0.join("state.db"), sql),
-            Ok(None) => Ok(None),
-            Err(e) => Err(anyhow::anyhow!("{e}")),
+// SQLite's read-only WAL path may normally create its shared-memory file.
+// Fence creation and removal in the child, even if a writer exits after our
+// sidecar check. Existing SHM can still be mapped for normal WAL locking.
+fn forbid_sqlite_file_creation() -> std::io::Result<()> {
+    use std::{io::Error, mem::size_of};
+    const MAKE_REG: u64 = 1 << 8;
+    const REMOVE_FILE: u64 = 1 << 5;
+    // Landlock ABI v1: the ruleset begins with one u64 handled_access_fs field.
+    let handled = MAKE_REG | REMOVE_FILE;
+    // SAFETY: The kernel receives a pointer to a live ABI-sized u64. Only raw
+    // syscalls and stack values are used in the pre-exec child.
+    unsafe {
+        let fd = libc::syscall(
+            libc::SYS_landlock_create_ruleset,
+            &raw const handled,
+            size_of::<u64>(),
+            0u32,
+        );
+        if fd < 0 {
+            return Err(Error::last_os_error());
         }
+        let fd = fd as libc::c_int;
+        let rc = libc::prctl(
+            libc::PR_SET_NO_NEW_PRIVS,
+            1 as libc::c_ulong,
+            0 as libc::c_ulong,
+            0 as libc::c_ulong,
+            0 as libc::c_ulong,
+        );
+        let result = if rc < 0 || libc::syscall(libc::SYS_landlock_restrict_self, fd, 0u32) < 0 {
+            Err(Error::last_os_error())
+        } else {
+            Ok(())
+        };
+        libc::close(fd);
+        result
     }
 }
-struct PrivateDb(PathBuf);
-impl Drop for PrivateDb {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-fn copy_database(db: &Path) -> Result<Option<PrivateDb>> {
-    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    fn sidecar(path: &Path, suffix: &str) -> PathBuf {
-        let mut s = path.as_os_str().to_owned();
-        s.push(suffix);
-        s.into()
-    }
-    fn metadata(path: &Path) -> Result<Option<[i128; 7]>> {
-        match fs::metadata(path) {
-            Ok(m) => Ok(Some([
-                m.dev().into(),
-                m.ino().into(),
-                m.len().into(),
-                m.mtime().into(),
-                m.mtime_nsec().into(),
-                m.ctime().into(),
-                m.ctime_nsec().into(),
-            ])),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e).context("checking SQLite database files"),
-        }
-    }
-    if metadata(db)?.is_none() {
+
+fn readonly_sqlite(db: &Path, sql: &str) -> Result<Option<String>> {
+    use std::os::unix::process::CommandExt;
+    if !db.try_exists().context("checking session database")? {
         return Ok(None);
     }
-    let wal = sidecar(db, "-wal");
-    let shm = sidecar(db, "-shm");
-    let copy = loop {
-        let seq = NEXT.fetch_add(1, Ordering::Relaxed);
-        let dir = env::temp_dir().join(format!("freeze-thaw-sqlite-{}-{seq}", std::process::id()));
-        match fs::DirBuilder::new().mode(0o700).create(&dir) {
-            Ok(()) => break PrivateDb(dir),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e).context("creating private SQLite staging directory"),
-        }
+    let sidecar = |suffix: &str| {
+        let mut path = db.as_os_str().to_os_string();
+        path.push(suffix);
+        PathBuf::from(path)
     };
-    let mut staged_main = None;
-    for _ in 0..3 {
-        let before = (metadata(db)?, metadata(&wal)?);
-        if before.0.is_none() {
-            return Ok(None);
-        }
-        let copy_one = |src: &Path, name: &str, present: bool| -> Result<bool> {
-            let dst = copy.0.join(name);
-            if !present {
-                match fs::remove_file(dst) {
-                    Ok(()) => (),
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-                    Err(e) => return Err(e).context("removing stale staged SQLite file"),
-                }
-                return Ok(true);
-            }
-            // Large databases are common. A same-filesystem reflink snapshots
-            // the bytes without a multi-GiB read; fall back on other filesystems.
-            const LARGE_FILE: u64 = 64 * 1024 * 1024;
-            if fs::metadata(src).is_ok_and(|m| m.len() >= LARGE_FILE)
-                && Command::new("cp")
-                    .args(["--reflink=always", "--"])
-                    .arg(src)
-                    .arg(&dst)
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status()
-                    .is_ok_and(|s| s.success())
-            {
-                return Ok(true);
-            }
-            match fs::copy(src, &dst) {
-                Ok(_) => Ok(true),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-                Err(e) => Err(e).context("copying SQLite database files"),
-            }
-        };
-        if staged_main != before.0 {
-            if !copy_one(db, "state.db", true)? || metadata(db)? != before.0 {
-                staged_main = None;
-                continue;
-            }
-            staged_main = before.0;
-        }
-        if !copy_one(&wal, "state.db-wal", before.1.is_some())? {
-            continue;
-        }
-        if !copy_one(&shm, "state.db-shm", metadata(&shm)?.is_some())? {
-            copy_one(&shm, "state.db-shm", false)?;
-        }
-        // Never query a mixture of generations across a writer checkpoint.
-        // The private SQLite connection can build its own WAL index if needed.
-        if before == (metadata(db)?, metadata(&wal)?) {
-            return Ok(Some(copy));
-        }
-    }
-    anyhow::bail!("SQLite database or WAL changed while being copied")
-}
-fn readonly_sqlite(db: &Path, sql: &str) -> Result<Option<String>> {
+    let wal = sidecar("-wal");
+    let has_wal = wal.try_exists().context("checking SQLite WAL")?;
+    let active = has_wal
+        && sidecar("-shm")
+            .try_exists()
+            .context("checking SQLite shared memory")?;
     let mut uri = String::from("file:");
     for &b in db.as_os_str().as_encoded_bytes() {
         if b.is_ascii_alphanumeric() || b"/-_.~".contains(&b) {
@@ -450,12 +395,42 @@ fn readonly_sqlite(db: &Path, sql: &str) -> Result<Option<String>> {
             let _ = write!(uri, "%{b:02X}");
         }
     }
-    // All SQLite opens are on a staged copy. Any SHM changes stay in scratch.
-    uri.push_str("?mode=ro");
-    let result = Command::new("sqlite3")
-        .args(["-readonly", "-batch", "-init", "/dev/null", "--", &uri, sql])
-        .output()
-        .context("running sqlite3")?;
+    uri.push_str(if active {
+        "?mode=ro"
+    } else {
+        "?mode=ro&immutable=1"
+    });
+    let mut sqlite = Command::new("sqlite3");
+    sqlite.args([
+        "-readonly",
+        "-batch",
+        "-init",
+        "/dev/null",
+        "-cmd",
+        "PRAGMA temp_store=MEMORY;",
+        "--",
+        &uri,
+        sql,
+    ]);
+    if active {
+        // SAFETY: the child hook uses only async-signal-safe syscalls; an error
+        // prevents execution rather than permitting an unguarded SQLite open.
+        unsafe {
+            sqlite.pre_exec(forbid_sqlite_file_creation);
+        }
+    }
+    let result = sqlite.output().context(if active {
+        "running sqlite3 with a no-create WAL guard"
+    } else {
+        "running sqlite3"
+    })?;
+    if !active && (has_wal || wal.try_exists().context("rechecking SQLite WAL")?) {
+        // Immutable ignores WAL data. An incomplete or newly appearing WAL is
+        // not evidence that the requested session is missing (or still exists).
+        anyhow::bail!(
+            "SQLite WAL exists without an established live WAL/SHM pair; session unverified"
+        );
+    }
     anyhow::ensure!(
         result.status.success(),
         "sqlite3 query failed ({})",
@@ -464,7 +439,7 @@ fn readonly_sqlite(db: &Path, sql: &str) -> Result<Option<String>> {
     let output = String::from_utf8_lossy(&result.stdout).trim().to_owned();
     Ok((!output.is_empty()).then_some(output))
 }
-pub(crate) fn resume_info(cmd: &str, databases: &mut DatabaseCopies) -> Option<Value> {
+pub(crate) fn resume_info(cmd: &str) -> Option<Value> {
     let (agent, id, profile) = resume_fields(cmd)?;
     let found = if agent == "hermes" {
         let base = match profile.as_deref() {
@@ -474,15 +449,14 @@ pub(crate) fn resume_info(cmd: &str, databases: &mut DatabaseCopies) -> Option<V
                 .map(PathBuf::from)
                 .unwrap_or_else(|| home().join(".hermes")),
         };
-        databases
-            .query(
-                &base.join("state.db"),
-                &format!(
-                    "SELECT 1 FROM sessions WHERE id = '{}' LIMIT 1",
-                    id.replace('\'', "''")
-                ),
-            )
-            .map(|row| row.is_some())
+        readonly_sqlite(
+            &base.join("state.db"),
+            &format!(
+                "SELECT 1 FROM sessions WHERE id = '{}' LIMIT 1",
+                id.replace('\'', "''")
+            ),
+        )
+        .map(|row| row.is_some())
     } else {
         Ok(id.len() == 36
             && id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
