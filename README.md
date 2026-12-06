@@ -55,9 +55,15 @@ gh attestation verify "$asset" --repo meowsigma/freeze-thaw \
 
 Verify each payload you intend to install. To install those exact bytes, put them and their release `.sha256` files in a local directory and use `sh ./install.sh --asset-dir /path/to/verified-assets` (Windows: `.\install.ps1 -AssetDir C:\path\to\verified-assets`). Do not expect old releases such as v0.1.0 to have attestations. Attestations bind assets to a build, not the raw bootstrap script to the browser download. To build from a reviewed checkout with stable Rust: `cargo install --locked --path crates/cli`.
 
-### macOS Accessibility
+### macOS Accessibility and autosave
 
-The first actual `thaw` of a non-empty snapshot requests Accessibility permission. If it isn’t granted, the command exits non-zero without reopening or moving windows. In **System Settings → Privacy & Security → Accessibility**, enable the **terminal or app that runs `freeze-thaw`** (for example Terminal or iTerm2), then retry `freeze-thaw thaw`. Restart that app if macOS still reports permission denied. `status`, `freeze`, and `thaw --dry-run` don’t prompt, but window titles can be missing without access.
+`freeze` and a non-empty actual `thaw` request **Accessibility** permission. If it is not granted, either command exits non-zero before saving a snapshot, launching an app, or moving a window. In **System Settings → Privacy & Security → Accessibility**, enable the **terminal or app that runs `freeze-thaw`** (for example Terminal or iTerm2), then retry. Restart that app if macOS still reports permission denied.
+
+`autosave` performs the same check without showing a consent prompt; without an existing grant it exits non-zero and saves nothing. `status` and `thaw --dry-run` do not request the permission. Freeze reports and excludes windows without a readable native title, and refuses to save an otherwise non-empty capture when every native window lacks a title.
+
+macOS does not install or manage a LaunchAgent, so macOS autosave is manual: schedule `freeze-thaw autosave` yourself only after testing it with a separate state directory. Restore works in the current Space only. Missing windows are grouped by app bundle (and browser profile), use normal Launch Services activation rather than forcing a new app instance, and wait up to five seconds for the app to reopen an exact title. A running non-browser app whose window does not return is reported as `not restored: app did not reopen this window`, not relaunched. Browser URLs are passed only when an unambiguous saved URL list was captured, with at most one activation per profile.
+
+New snapshots retain the captured display frame. If that display moves or changes logical size, thaw scales the saved geometry proportionally; if it is gone, thaw maps it to the primary visible display and keeps the title bar reachable. Old snapshots without display-frame metadata are clamped into view without guessing a scale.
 
 CI checks the ad-hoc code signature and stable identifier `com.meowsigma.freeze-thaw` on each macOS build. Ad-hoc signing is not notarization or a certificate-backed identity: macOS may ask for permission again after an upgrade. Grant persistence still needs testing on a Mac. See [macOS testing](docs/testing-macos.md).
 
