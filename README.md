@@ -38,7 +38,7 @@ Invoke-WebRequest https://raw.githubusercontent.com/meowsigma/freeze-thaw/vX.Y.Z
 .\install.ps1 -Version vX.Y.Z
 ```
 
-Pin both references as above. Neither the script nor the current Windows binary is Authenticode-signed; SmartScreen, Defender, or organization policy can block an unfamiliar download. If policy blocks it, follow your organization’s approved installation route rather than bypassing policy. The script installs in `%LOCALAPPDATA%\Programs\freeze-thaw` and adds the directory to your user `PATH`. If existing apps don’t pick up the change, sign out and back in. `-Autosave` registers an interactive-only task. `.\install.ps1 -Uninstall` removes managed files, PATH entry and task without removing snapshots. See [Windows testing](docs/testing-windows.md).
+Pin both references as above. Neither the script nor the current Windows binary is Authenticode-signed; no signing certificate is bundled or purchased for this release. SmartScreen, Defender, or organization policy can block an unfamiliar download. If policy blocks it, verify the release provenance and follow your organization’s approved installation route rather than disabling or bypassing protections. The script installs in `%LOCALAPPDATA%\Programs\freeze-thaw` and adds the directory to your user `PATH`. If existing apps don’t pick up the change, sign out and back in. `-Autosave` registers an interactive-only task. `.\install.ps1 -Uninstall` removes managed files, PATH entry and task without removing snapshots. See [Windows testing](docs/testing-windows.md).
 
 ### Verify release provenance
 

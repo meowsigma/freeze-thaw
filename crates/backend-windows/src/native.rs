@@ -1,4 +1,8 @@
-use super::{browser_root, exe_key, identity};
+use super::{
+    browser_root, exe_key,
+    geometry::{self, MonitorGeometry, Rect as LayoutRect},
+    identity,
+};
 use anyhow::{Context, Result, bail};
 use freeze_thaw_core::{
     backend::{Backend, Placement},
@@ -24,7 +28,7 @@ use windows_sys::{
             Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute},
             Gdi::{
                 EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST,
-                MONITORINFOEXW, MonitorFromRect, MonitorFromWindow,
+                MONITORINFOEXW, MonitorFromWindow,
             },
         },
         System::Threading::{
@@ -42,6 +46,31 @@ use windows_sys::{
 };
 
 pub struct Windows;
+
+const WINDOW_MESSAGE_TIMEOUT_MS: u32 = 250;
+const RESTORE_WINDOW_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn trace_restore(message: impl std::fmt::Display) {
+    if env::var_os("FREEZE_THAW_TRACE_RESTORE").is_some() {
+        eprintln!("freeze-thaw[win32]: {message}");
+    }
+}
+
+fn ensure_deadline(deadline: Instant, step: &str) -> Result<()> {
+    anyhow::ensure!(
+        Instant::now() < deadline,
+        "skipped: not responding (per-window deadline exceeded before {step})"
+    );
+    Ok(())
+}
+
+fn ensure_responsive(hwnd: HWND) -> Result<()> {
+    anyhow::ensure!(
+        unsafe { IsHungAppWindow(hwnd) } == 0,
+        "skipped: not responding"
+    );
+    Ok(())
+}
 
 // Thread-local DPI context: all geometry is physical screen pixels. Restore the
 // caller's context even when enumeration/placement fails.
@@ -86,6 +115,54 @@ fn monitor_info(handle: HMONITOR) -> Option<MONITORINFOEXW> {
 
 fn wide_text(slice: &[u16]) -> String {
     String::from_utf16_lossy(slice.split(|&ch| ch == 0).next().unwrap_or_default())
+}
+
+/// WM_GETTEXT is one of the cross-process window messages that can wait for an
+/// application's UI thread. Never use GetWindowText* here: a wedged target
+/// must turn into a skipped window rather than wedge capture or thaw.
+fn title(hwnd: HWND) -> Result<Option<String>> {
+    trace_restore(format_args!("read title for HWND {hwnd:?}"));
+    ensure_responsive(hwnd)?;
+    let flags = SMTO_ABORTIFHUNG | SMTO_BLOCK | SMTO_ERRORONEXIT;
+    let mut result = 0usize;
+    if unsafe {
+        SendMessageTimeoutW(
+            hwnd,
+            WM_GETTEXTLENGTH,
+            0,
+            0,
+            flags,
+            WINDOW_MESSAGE_TIMEOUT_MS,
+            &mut result,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error())
+            .context("skipped: not responding while reading title");
+    }
+    let length = result;
+    if length == 0 || length > 32_768 {
+        return Ok(None);
+    }
+    let mut buffer = vec![0u16; length + 1];
+    let mut copied = 0usize;
+    if unsafe {
+        SendMessageTimeoutW(
+            hwnd,
+            WM_GETTEXT,
+            buffer.len(),
+            buffer.as_mut_ptr() as LPARAM,
+            flags,
+            WINDOW_MESSAGE_TIMEOUT_MS,
+            &mut copied,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error())
+            .context("skipped: not responding while reading title");
+    }
+    let text = wide_text(&buffer);
+    Ok((!text.trim().is_empty()).then_some(text))
 }
 
 fn command_line(process: &Process) -> Option<Vec<String>> {
@@ -159,6 +236,12 @@ fn command_line(process: &Process) -> Option<Vec<String>> {
 }
 
 fn window_placement(hwnd: HWND) -> Option<WINDOWPLACEMENT> {
+    if unsafe { IsHungAppWindow(hwnd) } != 0 {
+        trace_restore(format_args!(
+            "skip HWND {hwnd:?}: not responding before GetWindowPlacement"
+        ));
+        return None;
+    }
     let mut place = WINDOWPLACEMENT {
         length: size_of::<WINDOWPLACEMENT>() as u32,
         ..Default::default()
@@ -166,13 +249,13 @@ fn window_placement(hwnd: HWND) -> Option<WINDOWPLACEMENT> {
     (unsafe { GetWindowPlacement(hwnd, &mut place) } != 0).then_some(place)
 }
 
-fn read_window(hwnd: HWND) -> Option<Window> {
+fn read_window(hwnd: HWND) -> Result<Option<Window>> {
     let style = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32;
     if unsafe { hwnd == GetShellWindow() || IsWindowVisible(hwnd) == 0 }
         || style & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) != 0
         || (style & WS_EX_APPWINDOW == 0 && !unsafe { GetWindow(hwnd, GW_OWNER) }.is_null())
     {
-        return None;
+        return Ok(None);
     }
     let mut cloaked = 0u32;
     if unsafe {
@@ -185,48 +268,50 @@ fn read_window(hwnd: HWND) -> Option<Window> {
     } < 0
         || cloaked != 0
     {
-        return None;
+        return Ok(None);
     }
-    let length = unsafe { GetWindowTextLengthW(hwnd) };
-    if length == 0 {
-        return None;
-    }
-    let mut title = vec![0u16; length as usize + 1];
-    let read = unsafe { GetWindowTextW(hwnd, title.as_mut_ptr(), length + 1) };
-    if read == 0 {
-        return None;
-    }
+    let Some(title) = title(hwnd)? else {
+        return Ok(None);
+    };
     let mut pid = 0;
     unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
     let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
     if handle.is_null() {
-        return None;
+        return Ok(None);
     }
     let process = Process(handle);
     let mut exe = vec![0u16; 32768];
     let mut capacity = exe.len() as u32;
     if unsafe { QueryFullProcessImageNameW(process.0, 0, exe.as_mut_ptr(), &mut capacity) } == 0 {
-        return None;
+        return Ok(None);
     }
-    let exe = String::from_utf16_lossy(exe.get(..capacity as usize)?);
+    let Some(exe) = exe.get(..capacity as usize).map(String::from_utf16_lossy) else {
+        return Ok(None);
+    };
     if exe
         .rsplit(['/', '\\'])
         .next()
         .is_some_and(|name| name.eq_ignore_ascii_case("ApplicationFrameHost.exe"))
     {
-        return None;
+        return Ok(None);
     }
     let mut args = command_line(&process).unwrap_or_default();
     // argv[0] is process-controlled. Use the verified image path instead.
     if !args.is_empty() {
         args.remove(0);
     }
+    if let Some(server_switch) = identity::com_server_switch(&args) {
+        trace_restore(format_args!(
+            "skip HWND {hwnd:?} ({exe}): COM-server argument {server_switch}"
+        ));
+        return Ok(None);
+    }
     let minimized = unsafe { IsIconic(hwnd) } != 0;
     let maximized = unsafe { IsZoomed(hwnd) } != 0;
     let monitor = monitor_info(unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) });
     let mut rect = RECT::default();
     if unsafe { GetWindowRect(hwnd, &mut rect) } == 0 {
-        return None;
+        return Ok(None);
     }
     let mut extra = std::collections::BTreeMap::from([
         ("win32_minimized".into(), json!(minimized)),
@@ -236,6 +321,13 @@ fn read_window(hwnd: HWND) -> Option<Window> {
             json!([rect.left, rect.top, rect.right, rect.bottom]),
         ),
     ]);
+    if let Some(info) = &monitor {
+        let monitor = &info.monitorInfo.rcMonitor;
+        extra.insert(
+            "win32_monitor_rect".into(),
+            json!([monitor.left, monitor.top, monitor.right, monitor.bottom]),
+        );
+    }
     if (minimized || maximized)
         && let Some(p) = window_placement(hwnd)
     {
@@ -265,9 +357,9 @@ fn read_window(hwnd: HWND) -> Option<Window> {
         }
     }
     args.insert(0, exe.clone());
-    Some(Window {
+    Ok(Some(Window {
         class: exe_key(&exe),
-        title: wide_text(&title),
+        title,
         floating: true,
         at: [rect.left, rect.top],
         size: [rect.right - rect.left, rect.bottom - rect.top],
@@ -280,7 +372,7 @@ fn read_window(hwnd: HWND) -> Option<Window> {
         cmd: Some(args),
         extra,
         ..Window::default()
-    })
+    }))
 }
 
 fn work_offset(info: &MONITORINFOEXW) -> [i32; 2] {
@@ -289,6 +381,59 @@ fn work_offset(info: &MONITORINFOEXW) -> [i32; 2] {
         m.rcWork.left - m.rcMonitor.left,
         m.rcWork.top - m.rcMonitor.top,
     ]
+}
+
+fn layout_rect(rect: &RECT) -> LayoutRect {
+    LayoutRect {
+        left: rect.left,
+        top: rect.top,
+        right: rect.right,
+        bottom: rect.bottom,
+    }
+}
+
+fn saved_monitor_rect(target: &Window) -> Option<LayoutRect> {
+    let values = target.extra.get("win32_monitor_rect")?.as_array()?;
+    if values.len() != 4 {
+        return None;
+    }
+    let value = |index: usize| {
+        values[index]
+            .as_i64()
+            .and_then(|value| i32::try_from(value).ok())
+    };
+    Some(LayoutRect {
+        left: value(0)?,
+        top: value(1)?,
+        right: value(2)?,
+        bottom: value(3)?,
+    })
+}
+
+fn current_monitor_geometries() -> Result<Vec<MonitorGeometry>> {
+    let mut handles = Vec::<HMONITOR>::new();
+    if unsafe {
+        EnumDisplayMonitors(
+            null_mut(),
+            null(),
+            Some(enum_monitor),
+            (&mut handles as *mut Vec<HMONITOR>) as LPARAM,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error()).context("EnumDisplayMonitors");
+    }
+    let monitors = handles
+        .into_iter()
+        .filter_map(monitor_info)
+        .map(|info| MonitorGeometry {
+            name: wide_text(&info.szDevice),
+            bounds: layout_rect(&info.monitorInfo.rcMonitor),
+            work: layout_rect(&info.monitorInfo.rcWork),
+        })
+        .collect::<Vec<_>>();
+    anyhow::ensure!(!monitors.is_empty(), "no display monitor");
+    Ok(monitors)
 }
 
 unsafe extern "system" fn enum_window(hwnd: HWND, data: LPARAM) -> i32 {
@@ -314,17 +459,37 @@ fn handle(address: &str) -> Result<HWND> {
     Ok(hwnd)
 }
 
+fn executable_for_window(hwnd: HWND) -> Option<String> {
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle.is_null() {
+        return None;
+    }
+    let process = Process(handle);
+    let mut exe = vec![0u16; 32768];
+    let mut capacity = exe.len() as u32;
+    if unsafe { QueryFullProcessImageNameW(process.0, 0, exe.as_mut_ptr(), &mut capacity) } == 0 {
+        return None;
+    }
+    exe.get(..capacity as usize).map(String::from_utf16_lossy)
+}
+
 fn standard_launch_window(w: &Window) -> bool {
     let Ok(hwnd) = handle(&w.address) else {
         return false;
     };
+    if unsafe { IsHungAppWindow(hwnd) } != 0 {
+        return false;
+    }
     let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32;
     style & (WS_CAPTION | WS_SYSMENU) == (WS_CAPTION | WS_SYSMENU)
         && unsafe { GetWindow(hwnd, GW_OWNER) }.is_null()
 }
 
 fn verify_identity(hwnd: HWND, entry: &Window) -> Result<()> {
-    let current = read_window(hwnd).context("window is no longer eligible")?;
+    ensure_responsive(hwnd)?;
+    let current = read_window(hwnd)?.context("window is no longer eligible")?;
     anyhow::ensure!(
         current.pid == entry.pid && identity::same(entry, &current, exe_key),
         "window identity changed before placement"
@@ -332,8 +497,28 @@ fn verify_identity(hwnd: HWND, entry: &Window) -> Result<()> {
     Ok(())
 }
 
-fn set_position(hwnd: HWND, at: [i32; 2], size: [i32; 2]) -> Result<()> {
+fn show_window_async(
+    hwnd: HWND,
+    command: SHOW_WINDOW_CMD,
+    deadline: Instant,
+    step: &str,
+) -> Result<()> {
+    ensure_deadline(deadline, step)?;
+    ensure_responsive(hwnd)?;
+    trace_restore(format_args!("{step} asynchronously for HWND {hwnd:?}"));
+    // This queues the state change to another application's UI thread instead
+    // of synchronously waiting on it.
+    unsafe { ShowWindowAsync(hwnd, command) };
+    Ok(())
+}
+
+fn set_position(hwnd: HWND, at: [i32; 2], size: [i32; 2], deadline: Instant) -> Result<()> {
+    ensure_deadline(deadline, "SetWindowPos")?;
+    ensure_responsive(hwnd)?;
     anyhow::ensure!(size.into_iter().all(|side| side > 0), "invalid window size");
+    trace_restore(format_args!(
+        "SetWindowPos asynchronously for HWND {hwnd:?} at {at:?} size {size:?}"
+    ));
     if unsafe {
         SetWindowPos(
             hwnd,
@@ -342,7 +527,7 @@ fn set_position(hwnd: HWND, at: [i32; 2], size: [i32; 2]) -> Result<()> {
             at[1],
             size[0],
             size[1],
-            SWP_NOACTIVATE | SWP_NOZORDER,
+            SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSENDCHANGING | SWP_ASYNCWINDOWPOS,
         )
     } == 0
     {
@@ -358,6 +543,9 @@ impl Windows {
             .as_deref()
             .and_then(<[_]>::split_first)
             .context("no saved executable")?;
+        if let Some(server_switch) = identity::com_server_switch(args) {
+            bail!("skipped COM-server launch argument {server_switch}");
+        }
         let path = Path::new(exe);
         anyhow::ensure!(
             path.is_absolute()
@@ -372,24 +560,36 @@ impl Windows {
         argv.extend(freeze_thaw_desktop::browser_args(w).unwrap_or_else(|| args.to_vec()));
         Ok(argv)
     }
-    fn launch_planned(&self, w: &Window, argv: &[String]) -> Result<Option<Window>> {
+    fn launch_planned(
+        &self,
+        w: &Window,
+        argv: &[String],
+        deadline: Instant,
+    ) -> Result<Option<Window>> {
+        ensure_deadline(deadline, "launch")?;
         let exe = &argv[0];
         let prior = self
-            .windows()?
+            .windows_until(Some(deadline))?
             .into_iter()
             .map(|w| w.address)
             .collect::<HashSet<_>>();
+        trace_restore(format_args!("launching {:?} for {:?}", exe, w.title));
         let mut child = Command::new(exe)
             .args(&argv[1..])
             .spawn()
             .with_context(|| format!("launching {exe}"))?;
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let five_seconds = Instant::now() + Duration::from_secs(5);
+        let launch_deadline = if five_seconds < deadline {
+            five_seconds
+        } else {
+            deadline
+        };
         let mut stable = None;
-        while Instant::now() < deadline {
+        while Instant::now() < launch_deadline {
             if child.try_wait()?.is_some() {
                 return Ok(None);
             }
-            let windows = self.windows()?;
+            let windows = self.windows_until(Some(launch_deadline))?;
             let candidate = identity::launch_candidate(w, windows, child.id(), &prior, exe_key)
                 .map_err(anyhow::Error::msg)?;
             if let Some(candidate) = candidate.filter(standard_launch_window) {
@@ -407,7 +607,65 @@ impl Windows {
             }
             thread::sleep(Duration::from_millis(100));
         }
+        ensure_deadline(deadline, "launch polling")?;
         Ok(None)
+    }
+
+    fn windows_until(&self, deadline: Option<Instant>) -> Result<Vec<Window>> {
+        let _dpi = Dpi::enter()?;
+        let mut handles = Vec::<HWND>::new();
+        if unsafe {
+            EnumWindows(
+                Some(enum_window),
+                (&mut handles as *mut Vec<HWND>) as LPARAM,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error()).context("EnumWindows");
+        }
+        let monitors = self.monitors()?;
+        let mut windows = Vec::new();
+        for hwnd in handles {
+            if let Some(deadline) = deadline {
+                ensure_deadline(deadline, "enumerating windows")?;
+            }
+            match read_window(hwnd) {
+                Ok(Some(mut window)) => {
+                    window.monitor = monitors
+                        .iter()
+                        .find(|monitor| monitor.name == window.monitor_name)
+                        .map_or(-1, |monitor| monitor.id);
+                    windows.push(window);
+                }
+                Ok(None) => {}
+                Err(error) => trace_restore(format_args!(
+                    "skip HWND {hwnd:?} during enumeration: {error:#}"
+                )),
+            }
+        }
+        Ok(windows)
+    }
+
+    fn hung_executable_keys(&self) -> Result<HashSet<String>> {
+        let mut handles = Vec::<HWND>::new();
+        if unsafe {
+            EnumWindows(
+                Some(enum_window),
+                (&mut handles as *mut Vec<HWND>) as LPARAM,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error()).context("EnumWindows");
+        }
+        Ok(handles
+            .into_iter()
+            .filter(|hwnd| unsafe { IsHungAppWindow(*hwnd) } != 0)
+            .filter_map(|hwnd| {
+                let exe = executable_for_window(hwnd)?;
+                trace_restore(format_args!("hung HWND {hwnd:?}: skip executable {exe:?}"));
+                Some(exe_key(&exe))
+            })
+            .collect())
     }
 
     pub fn prepare_restore(&self) -> Result<()> {
@@ -415,9 +673,29 @@ impl Windows {
     }
     pub fn build_thaw_plan(&self, saved: &[Window]) -> Result<DesktopPlan> {
         let live = self.windows()?;
-        Ok(identity::plan(saved, live, exe_key, |w| {
+        let hung_executables = self.hung_executable_keys()?;
+        let mut plan = identity::plan(saved, live, exe_key, |w| {
             Self::launch_argv(w).map_err(|e| e.to_string())
-        }))
+        });
+        for (target, decision) in plan.saved.iter().zip(&mut plan.decisions) {
+            if matches!(&*decision, Decision::Launch(_))
+                && hung_executables.contains(&exe_key(&target.class))
+            {
+                *decision = Decision::Skip(
+                    "skipped: not responding (a hung window with this executable is present)"
+                        .into(),
+                );
+                continue;
+            }
+            if let Some((_, args)) = target.cmd.as_deref().and_then(<[_]>::split_first)
+                && let Some(server_switch) = identity::com_server_switch(args)
+            {
+                *decision = Decision::Skip(format!(
+                    "skipped COM-server launch argument {server_switch}"
+                ));
+            }
+        }
+        Ok(plan)
     }
     pub fn execute_thaw(&self, plan: DesktopPlan) -> Result<(usize, usize, Vec<String>)> {
         let DesktopPlan {
@@ -433,58 +711,79 @@ impl Windows {
             .map(|w| w.address.clone())
             .collect::<HashSet<_>>();
         for (w, decision) in saved.iter().zip(decisions) {
+            let deadline = Instant::now() + RESTORE_WINDOW_TIMEOUT;
+            trace_restore(format_args!("restore start {:?}: {:?}", w.class, w.title));
             let result = (|| -> Result<()> {
-                let entry = match decision {
+                let (entry, was_launch) = match decision {
                     Decision::Skip(reason) => bail!("{reason}"),
-                    Decision::Retain(i) => {
-                        open += 1;
-                        live[i].clone()
-                    }
+                    Decision::Retain(i) => (live[i].clone(), false),
                     Decision::Launch(argv) => {
                         let fresh = self
-                            .launch_planned(w, &argv)?
+                            .launch_planned(w, &argv, deadline)?
                             .context("could not identify a newly launched window")?;
                         anyhow::ensure!(
                             used.insert(fresh.address.clone()),
                             "window already known before launch"
                         );
-                        reopened += 1;
-                        fresh
+                        (fresh, true)
                     }
                 };
-                self.restore_placement(w, &entry)
+                self.restore_placement(w, &entry, deadline)?;
+                if was_launch {
+                    reopened += 1;
+                } else {
+                    open += 1;
+                }
+                Ok(())
             })();
             if let Err(error) = result {
+                trace_restore(format_args!("restore skipped {:?}: {error:#}", w.title));
                 failures.push(format!("{}: {error:#}", w.class));
             }
         }
         Ok((open, reopened, failures))
     }
 
-    fn restore_placement(&self, target: &Window, entry: &Window) -> Result<()> {
+    fn restore_placement(&self, target: &Window, entry: &Window, deadline: Instant) -> Result<()> {
         let _dpi = Dpi::enter()?;
+        ensure_deadline(deadline, "restore setup")?;
         let hwnd = handle(&entry.address)?;
+        ensure_responsive(hwnd)?;
         let [x, y] = target.at;
         let [width, height] = target.size;
         anyhow::ensure!(width > 0 && height > 0, "invalid window size");
-        let mut rect = RECT {
+        let target_rect = LayoutRect {
             left: x,
             top: y,
             right: x.saturating_add(width),
             bottom: y.saturating_add(height),
         };
-        let info = monitor_info(unsafe { MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST) })
-            .context("no display monitor")?;
-        let work = &info.monitorInfo.rcWork;
-        // If that display/geometry disappeared, keep at least the top-left
-        // usable instead of positioning the app outside the current desktop.
-        if x < work.left || x >= work.right || y < work.top || y >= work.bottom {
-            rect.left = work.left;
-            rect.top = work.top;
-            rect.right = rect.left.saturating_add(width);
-            rect.bottom = rect.top.saturating_add(height);
+        let monitors = current_monitor_geometries()?;
+        ensure_deadline(deadline, "resolving current monitors")?;
+        let resolved = geometry::resolve_rect(
+            target_rect,
+            &target.monitor_name,
+            saved_monitor_rect(target),
+            &monitors,
+        )
+        .context("no display monitor")?;
+        let monitor = &monitors[resolved.monitor_index];
+        if resolved.used_fallback {
+            eprintln!(
+                "{}: saved monitor {:?} is unavailable; using {:?}",
+                target.class, target.monitor_name, monitor.name
+            );
         }
-        let [dx, dy] = work_offset(&info);
+        if resolved.clamped {
+            eprintln!(
+                "{}: clamped restored rectangle on {:?} so its title bar stays reachable",
+                target.class, monitor.name
+            );
+        }
+        trace_restore(format_args!(
+            "restore {:?} on {:?} at {:?}",
+            target.title, monitor.name, resolved.rect
+        ));
         let minimized = target
             .extra
             .get("win32_minimized")
@@ -495,28 +794,21 @@ impl Windows {
             .get("win32_maximized")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        let mut placement = window_placement(hwnd).context("GetWindowPlacement")?;
-        placement.flags = 0;
-        placement.showCmd = if minimized {
-            SW_SHOWMINNOACTIVE
-        } else if maximized {
-            SW_SHOWMAXIMIZED
-        } else {
-            SW_SHOWNOACTIVATE
-        } as u32;
-        placement.rcNormalPosition = RECT {
-            left: rect.left - dx,
-            top: rect.top - dy,
-            right: rect.right - dx,
-            bottom: rect.bottom - dy,
-        };
         verify_identity(hwnd, entry)?;
-        if unsafe { SetWindowPlacement(hwnd, &placement) } == 0 {
-            return Err(io::Error::last_os_error()).context("SetWindowPlacement");
-        }
-        if !minimized && !maximized {
-            verify_identity(hwnd, entry)?;
-            set_position(hwnd, [rect.left, rect.top], target.size)?;
+        // ShowWindowAsync and SWP_ASYNCWINDOWPOS only queue cross-process UI
+        // work. They avoid waiting indefinitely on an application's UI thread
+        // while placement is requested.
+        show_window_async(hwnd, SW_SHOWNOACTIVATE, deadline, "showing window")?;
+        set_position(
+            hwnd,
+            [resolved.rect.left, resolved.rect.top],
+            [resolved.rect.width(), resolved.rect.height()],
+            deadline,
+        )?;
+        if minimized {
+            show_window_async(hwnd, SW_SHOWMINNOACTIVE, deadline, "minimizing window")?;
+        } else if maximized {
+            show_window_async(hwnd, SW_SHOWMAXIMIZED, deadline, "maximizing window")?;
         }
         Ok(())
     }
@@ -524,29 +816,7 @@ impl Windows {
 
 impl Backend for Windows {
     fn windows(&self) -> Result<Vec<Window>> {
-        let _dpi = Dpi::enter()?;
-        let mut handles = Vec::<HWND>::new();
-        if unsafe {
-            EnumWindows(
-                Some(enum_window),
-                (&mut handles as *mut Vec<HWND>) as LPARAM,
-            )
-        } == 0
-        {
-            return Err(io::Error::last_os_error()).context("EnumWindows");
-        }
-        let monitors = self.monitors()?;
-        Ok(handles
-            .into_iter()
-            .filter_map(read_window)
-            .map(|mut w| {
-                w.monitor = monitors
-                    .iter()
-                    .find(|m| m.name == w.monitor_name)
-                    .map_or(-1, |m| m.id);
-                w
-            })
-            .collect())
+        self.windows_until(None)
     }
 
     fn monitors(&self) -> Result<Vec<Monitor>> {
@@ -605,20 +875,30 @@ impl Backend for Windows {
     }
 
     fn launch(&self, w: &Window) -> Result<Option<Window>> {
-        self.launch_planned(w, &Self::launch_argv(w)?)
+        anyhow::ensure!(
+            !self.hung_executable_keys()?.contains(&exe_key(&w.class)),
+            "skipped: not responding (a hung window with this executable is present)"
+        );
+        self.launch_planned(
+            w,
+            &Self::launch_argv(w)?,
+            Instant::now() + RESTORE_WINDOW_TIMEOUT,
+        )
     }
 
     fn place(&self, address: &str, placement: Placement<'_>) -> Result<()> {
         let _dpi = Dpi::enter()?;
+        let deadline = Instant::now() + RESTORE_WINDOW_TIMEOUT;
         let hwnd = handle(address)?;
+        ensure_responsive(hwnd)?;
         match placement {
-            Placement::Geometry { at, size } => set_position(hwnd, at, size),
+            Placement::Geometry { at, size } => set_position(hwnd, at, size, deadline),
             Placement::Resize(size) => {
                 let mut rect = RECT::default();
                 if unsafe { GetWindowRect(hwnd, &mut rect) } == 0 {
                     return Err(io::Error::last_os_error()).context("GetWindowRect");
                 }
-                set_position(hwnd, [rect.left, rect.top], size)
+                set_position(hwnd, [rect.left, rect.top], size, deadline)
             }
             _ => bail!("Windows does not support tiling, docking, or virtual desktop placement"),
         }

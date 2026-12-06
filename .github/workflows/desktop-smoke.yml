@@ -61,7 +61,7 @@ jobs:
             -Binary (Join-Path $PWD 'target\release\freeze-thaw.exe') `
             -WorkRoot (Join-Path $env:RUNNER_TEMP 'freeze-thaw-desktop-smoke')
 
-      - name: macOS TextEdit denial-path runtime smoke
+      - name: macOS TextEdit runtime smoke (Accessibility-aware)
         if: runner.os == 'macOS'
         shell: bash
         run: bash tests/desktop-smoke-macos.sh "$PWD/target/release/freeze-thaw" "$RUNNER_TEMP/freeze-thaw-desktop-smoke"

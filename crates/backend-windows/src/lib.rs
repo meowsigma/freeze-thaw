@@ -1,3 +1,5 @@
+#[cfg(any(windows, test))]
+mod geometry;
 #[cfg(windows)]
 mod native;
 #[cfg(windows)]

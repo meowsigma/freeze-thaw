@@ -5,6 +5,35 @@ use freeze_thaw_core::{
 };
 use std::collections::HashSet;
 
+pub(super) fn com_server_switch(args: &[String]) -> Option<&str> {
+    args.iter().find_map(|arg| {
+        let switch = arg
+            .split(['=', ':'])
+            .next()
+            .unwrap_or(arg.as_str())
+            .to_ascii_lowercase();
+        matches!(
+            switch.as_str(),
+            "-embedding"
+                | "/embedding"
+                | "--embedding"
+                | "-servername"
+                | "/servername"
+                | "--servername"
+                | "-automation"
+                | "/automation"
+                | "--automation"
+                | "-comserver"
+                | "/comserver"
+                | "--comserver"
+                | "-regserver"
+                | "/regserver"
+                | "--regserver"
+        )
+        .then_some(arg.as_str())
+    })
+}
+
 pub(super) fn same(saved: &Window, live: &Window, exe: impl Fn(&str) -> String) -> bool {
     !saved.class.trim().is_empty()
         && !saved.title.trim().is_empty()
@@ -80,6 +109,20 @@ mod tests {
             pid,
             ..Window::default()
         }
+    }
+
+    #[test]
+    fn com_server_switches_are_never_relaunchable() {
+        for args in [
+            vec!["-Embedding".into()],
+            vec!["/ServerName=window-layout".into()],
+            vec!["-ServerName:window-layout".into()],
+            vec!["--automation".into()],
+            vec!["-RegServer".into()],
+        ] {
+            assert!(com_server_switch(&args).is_some(), "{args:?}");
+        }
+        assert!(com_server_switch(&["document.txt".into()]).is_none());
     }
 
     #[test]

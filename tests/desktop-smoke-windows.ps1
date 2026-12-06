@@ -34,7 +34,17 @@ public static class FreezeThawDesktopSmoke {
     public static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    public static extern int GetWindowTextW(IntPtr hWnd, StringBuilder text, int maxCount);
+    public static extern IntPtr SendMessageTimeoutW(
+        IntPtr hWnd,
+        uint message,
+        UIntPtr wParam,
+        StringBuilder lParam,
+        uint flags,
+        uint timeout,
+        out IntPtr result);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern bool IsHungAppWindow(IntPtr hWnd);
 
     [DllImport("user32.dll", SetLastError = true)]
     public static extern bool IsWindow(IntPtr hWnd);
@@ -59,8 +69,21 @@ public static class FreezeThawDesktopSmoke {
 
 function Get-WindowTitle {
     param([IntPtr]$Handle)
+    if ([FreezeThawDesktopSmoke]::IsHungAppWindow($Handle)) { return '' }
     $text = [Text.StringBuilder]::new(2048)
-    [void][FreezeThawDesktopSmoke]::GetWindowTextW($Handle, $text, $text.Capacity)
+    $result = [IntPtr]::Zero
+    # SMTO_BLOCK | SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT. A runner-owned or
+    # elevated window cannot make test discovery wait on its UI thread.
+    $status = [FreezeThawDesktopSmoke]::SendMessageTimeoutW(
+        $Handle,
+        [uint32]0x000D,
+        [UIntPtr]$text.Capacity,
+        $text,
+        [uint32]0x0023,
+        [uint32]250,
+        [ref]$result
+    )
+    if ($status -eq [IntPtr]::Zero) { return '' }
     $text.ToString()
 }
 
@@ -180,22 +203,143 @@ function Close-ExactWindow {
     [void][FreezeThawDesktopSmoke]::PostMessageW($Window.Handle, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) # WM_CLOSE
 }
 
+function Write-FreezeThawTimeoutDiagnostics {
+    param(
+        [string]$Path,
+        [int]$ProcessId,
+        [DateTime]$StartedAt,
+        [string[]]$Arguments,
+        [int]$TimeoutSeconds
+    )
+    $lines = @(
+        "freeze-thaw timeout after $TimeoutSeconds seconds",
+        "pid: $ProcessId",
+        "started_utc: $($StartedAt.ToString('o'))",
+        "arguments: $($Arguments -join ' ')"
+    )
+    try {
+        $child = Get-Process -Id $ProcessId -ErrorAction Stop
+        $lines += 'exact child process:'
+        $lines += ($child | Select-Object Id, ProcessName, StartTime, Responding, CPU, Path | Format-List | Out-String).TrimEnd()
+        $lines += 'exact child command line:'
+        $lines += (Get-CimInstance Win32_Process -Filter "ProcessId = $ProcessId" -ErrorAction Stop |
+            Select-Object ProcessId, ParentProcessId, CommandLine | Format-List | Out-String).TrimEnd()
+    } catch {
+        $lines += "exact child process was unavailable while collecting diagnostics: $($_.Exception.Message)"
+    }
+    try {
+        $stateFiles = Get-ChildItem -LiteralPath $state -Recurse -File -ErrorAction Stop |
+            Select-Object FullName, Length, LastWriteTimeUtc | Format-Table -AutoSize | Out-String
+        $lines += 'state files at timeout:'
+        $lines += $stateFiles.TrimEnd()
+    } catch {
+        $lines += "could not list state files: $($_.Exception.Message)"
+    }
+    [IO.File]::WriteAllText($Path, (($lines -join [Environment]::NewLine) + [Environment]::NewLine))
+}
+
 function Invoke-FreezeThaw {
-    param([string]$LogName, [string[]]$Arguments)
+    param(
+        [string]$LogName,
+        [string[]]$Arguments,
+        [int]$TimeoutSeconds = 120
+    )
     $log = Join-Path $logs $LogName
+    $diagnostics = "$log.timeout-diagnostics.txt"
     Write-Host "> $Binary $($Arguments -join ' ')"
-    $output = @(& $Binary @Arguments 2>&1)
-    $exitCode = $LASTEXITCODE
-    $text = ($output | Out-String).TrimEnd()
-    [IO.File]::WriteAllText($log, $text + [Environment]::NewLine)
-    if ($text) { Write-Host $text }
+    $startInfo = [Diagnostics.ProcessStartInfo]::new()
+    $startInfo.FileName = $Binary
+    $startInfo.UseShellExecute = $false
+    $startInfo.CreateNoWindow = $true
+    $startInfo.RedirectStandardOutput = $true
+    $startInfo.RedirectStandardError = $true
+    foreach ($argument in $Arguments) {
+        # ArgumentList preserves whitespace and Unicode without re-parsing a
+        # hand-built command line. The smoke job runs under PowerShell 7.
+        [void]$startInfo.ArgumentList.Add($argument)
+    }
+    $process = [Diagnostics.Process]::new()
+    $process.StartInfo = $startInfo
+    $processId = $null
+    $startedAt = $null
+    $timedOut = $false
+    $stdout = ''
+    $stderr = ''
+    $exitCode = $null
+    try {
+        if (!$process.Start()) { throw 'Could not start freeze-thaw' }
+        $processId = $process.Id
+        $startedAt = $process.StartTime.ToUniversalTime()
+        $stdoutTask = $process.StandardOutput.ReadToEndAsync()
+        $stderrTask = $process.StandardError.ReadToEndAsync()
+        if (!$process.WaitForExit($TimeoutSeconds * 1000)) {
+            $timedOut = $true
+            Write-FreezeThawTimeoutDiagnostics -Path $diagnostics -ProcessId $processId -StartedAt $startedAt -Arguments $Arguments -TimeoutSeconds $TimeoutSeconds
+            try {
+                $child = Get-Process -Id $processId -ErrorAction Stop
+                if ($child.StartTime.ToUniversalTime().Ticks -eq $startedAt.Ticks) {
+                    # This is the exact CLI PID started above; never terminate a
+                    # process by image name or a process tree.
+                    $child.Kill()
+                    if (!$child.WaitForExit(10000)) {
+                        Add-Content -LiteralPath $diagnostics -Value 'Exact child did not exit within 10 seconds after Kill().'
+                    }
+                } else {
+                    Add-Content -LiteralPath $diagnostics -Value 'Refused to terminate PID: its start time no longer matches the child started by this smoke test.'
+                }
+            } catch {
+                Add-Content -LiteralPath $diagnostics -Value "Exact child termination was unavailable: $($_.Exception.Message)"
+            }
+        }
+        if (!$timedOut) {
+            # WaitForExit(timeout) already observed process exit; this flushes
+            # redirected pipes without adding an unbounded wait.
+            $process.WaitForExit()
+        } else {
+            [void]$process.WaitForExit(10000)
+        }
+        if ($stdoutTask.Wait(10000)) {
+            $stdout = $stdoutTask.GetAwaiter().GetResult()
+        } else {
+            $stdout = '[stdout was still open after the timeout diagnostic window]'
+        }
+        if ($stderrTask.Wait(10000)) {
+            $stderr = $stderrTask.GetAwaiter().GetResult()
+        } else {
+            $stderr = '[stderr was still open after the timeout diagnostic window]'
+        }
+        if ($process.HasExited) {
+            $exitCode = $process.ExitCode
+        } else {
+            $exitCode = 'timed out while still running'
+        }
+    } finally {
+        $process.Dispose()
+    }
+    $record = @(
+        "command: $Binary $($Arguments -join ' ')",
+        "exit_code: $exitCode",
+        '--- stdout ---',
+        $stdout.TrimEnd(),
+        '--- stderr ---',
+        $stderr.TrimEnd()
+    ) -join [Environment]::NewLine
+    [IO.File]::WriteAllText($log, $record + [Environment]::NewLine)
+    if ($stdout) { Write-Host $stdout.TrimEnd() }
+    if ($stderr) { Write-Host $stderr.TrimEnd() }
+    if ($timedOut) {
+        throw "freeze-thaw exceeded the $TimeoutSeconds second timeout; only child PID $processId was targeted for termination. See $log and $diagnostics"
+    }
     if ($exitCode -ne 0) { throw "freeze-thaw exited $exitCode; see $log" }
-    $text
+    $stdout.TrimEnd()
 }
 
 $started = @()
 $initial = @()
 $restored = @()
+$hadRestoreTrace = Test-Path Env:FREEZE_THAW_TRACE_RESTORE
+$previousRestoreTrace = $env:FREEZE_THAW_TRACE_RESTORE
+$env:FREEZE_THAW_TRACE_RESTORE = '1'
 try {
     $token = "freeze-thaw-desktop-smoke-$([Guid]::NewGuid().ToString('N'))"
     $positions = @(
@@ -225,6 +369,17 @@ try {
     if ($snapshotFiles.Count -ne 1) { throw "Expected one frozen snapshot, found $($snapshotFiles.Count)" }
     $snapshotPath = $snapshotFiles[0].FullName
     $snapshot = Get-Content -LiteralPath $snapshotPath -Raw | ConvertFrom-Json
+    $comServerRows = @()
+    foreach ($candidate in @($snapshot.windows)) {
+        foreach ($argument in @($candidate.cmd | Select-Object -Skip 1)) {
+            if ([string]$argument -match '^(?i)(?:--?|/)(?:embedding|servername|automation|comserver|regserver)(?:=.*)?$') {
+                $comServerRows += "title='$($candidate.title)' command='$([string]::Join(' ', @($candidate.cmd)))'"
+            }
+        }
+    }
+    if ($comServerRows.Count -ne 0) {
+        throw "Freeze captured one or more COM-server windows that must be skipped: $($comServerRows -join '; ')"
+    }
     $saved = @($snapshot.windows | Where-Object { $_.title -like "*$token*" })
     if ($saved.Count -ne 2) {
         Get-Content -LiteralPath $snapshotPath -Raw | Write-Host
@@ -299,5 +454,10 @@ try {
         } catch {
             # The normal WM_CLOSE path has already exited the process.
         }
+    }
+    if ($hadRestoreTrace) {
+        $env:FREEZE_THAW_TRACE_RESTORE = $previousRestoreTrace
+    } else {
+        Remove-Item Env:FREEZE_THAW_TRACE_RESTORE -ErrorAction SilentlyContinue
     }
 }
