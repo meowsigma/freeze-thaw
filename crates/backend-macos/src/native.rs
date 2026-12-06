@@ -487,6 +487,12 @@ impl MacOs {
         // bounded so one unresponsive browser cannot stall thaw for 5 s × N.
         let overall = Instant::now() + BROWSER_RESTORE_BUDGET;
         for (index, argv) in launches {
+            if Instant::now() >= overall {
+                // Budget spent: don't launch windows we can no longer place;
+                // they are reported as not restored instead.
+                matches.push(None);
+                continue;
+            }
             let target = saved.get(*index).context("missing saved browser window")?;
             let (bundle, args) = argv.split_first().context("missing saved browser bundle")?;
             // Each saved window remains an independent `--new-window` request.
@@ -677,7 +683,7 @@ impl MacOs {
                         let target = &saved[index];
                         let Some(matched) = matched else {
                             failures.push(format!(
-                                "{}: not restored: app did not reopen this window",
+                                "{}: not restored: app did not reopen this window in time",
                                 target.class
                             ));
                             continue;
