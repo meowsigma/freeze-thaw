@@ -15,6 +15,14 @@ $logs = Join-Path $WorkRoot 'logs'
 $state = Join-Path $WorkRoot 'state with spaces Ω'
 $documents = Join-Path $WorkRoot 'documents with spaces Ω'
 New-Item -ItemType Directory -Force -Path $logs, $state, $documents | Out-Null
+# The CLI emits JSON as UTF-8. Decode redirected output with an exception
+# fallback so a malformed product byte stream fails the smoke test instead of
+# silently changing a title used by a strict assertion.
+$utf8 = [Text.UTF8Encoding]::new($false, $true)
+$previousConsoleOutputEncoding = [Console]::OutputEncoding
+$previousOutputEncoding = $OutputEncoding
+[Console]::OutputEncoding = $utf8
+$OutputEncoding = $utf8
 
 Add-Type -TypeDefinition @'
 using System;
@@ -170,6 +178,17 @@ function Test-RectNear {
         [Math]::Abs([int]$Expected.Height - [int]$Actual.Height) -le $Tolerance
 }
 
+function Get-PreviewTitle {
+    param([string]$Title)
+    # DesktopPlan::preview redacts/normalizes display titles and retains the
+    # first 64 Unicode scalar values. These test names contain only BMP code
+    # points and no URLs, so the whitespace-normalized title below is the exact
+    # public JSON projection; compare it together with class and geometry, not with the private full
+    # snapshot title.
+    $normalized = (([regex]::Matches($Title, '\S+') | ForEach-Object Value) -join ' ')
+    $normalized.Substring(0, [Math]::Min(64, $normalized.Length))
+}
+
 function Wait-RectNear {
     param($Expected, [IntPtr]$Handle, [int]$TimeoutSeconds = 10)
     $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
@@ -253,6 +272,10 @@ function Invoke-FreezeThaw {
     $startInfo.CreateNoWindow = $true
     $startInfo.RedirectStandardOutput = $true
     $startInfo.RedirectStandardError = $true
+    # This is independent of the runner's OEM console code page. The strict
+    # decoder is also an assertion that freeze-thaw's JSON is valid UTF-8.
+    $startInfo.StandardOutputEncoding = $utf8
+    $startInfo.StandardErrorEncoding = $utf8
     foreach ($argument in $Arguments) {
         # ArgumentList preserves whitespace and Unicode without re-parsing a
         # hand-built command line. The smoke job runs under PowerShell 7.
@@ -263,6 +286,7 @@ function Invoke-FreezeThaw {
     $processId = $null
     $startedAt = $null
     $timedOut = $false
+    $streamLeak = $false
     $stdout = ''
     $stderr = ''
     $exitCode = $null
@@ -291,22 +315,28 @@ function Invoke-FreezeThaw {
                 Add-Content -LiteralPath $diagnostics -Value "Exact child termination was unavailable: $($_.Exception.Message)"
             }
         }
-        if (!$timedOut) {
-            # WaitForExit(timeout) already observed process exit; this flushes
-            # redirected pipes without adding an unbounded wait.
-            $process.WaitForExit()
-        } else {
-            [void]$process.WaitForExit(10000)
-        }
-        if ($stdoutTask.Wait(10000)) {
+        # Do not call the unbounded WaitForExit() overload here. A GUI child
+        # that inherited stdout/stderr could keep those pipes open after the
+        # CLI exited. Wait for both stream readers together under one bound.
+        $streamsClosed = [System.Threading.Tasks.Task]::WaitAll(
+            [System.Threading.Tasks.Task[]]@($stdoutTask, $stderrTask),
+            10000
+        )
+        if ($streamsClosed) {
             $stdout = $stdoutTask.GetAwaiter().GetResult()
-        } else {
-            $stdout = '[stdout was still open after the timeout diagnostic window]'
-        }
-        if ($stderrTask.Wait(10000)) {
             $stderr = $stderrTask.GetAwaiter().GetResult()
         } else {
-            $stderr = '[stderr was still open after the timeout diagnostic window]'
+            $streamLeak = $true
+            $stdout = if ($stdoutTask.IsCompleted) {
+                $stdoutTask.GetAwaiter().GetResult()
+            } else {
+                '[stdout remained open for 10 seconds after the CLI exit/timeout check]'
+            }
+            $stderr = if ($stderrTask.IsCompleted) {
+                $stderrTask.GetAwaiter().GetResult()
+            } else {
+                '[stderr remained open for 10 seconds after the CLI exit/timeout check]'
+            }
         }
         if ($process.HasExited) {
             $exitCode = $process.ExitCode
@@ -324,11 +354,14 @@ function Invoke-FreezeThaw {
         '--- stderr ---',
         $stderr.TrimEnd()
     ) -join [Environment]::NewLine
-    [IO.File]::WriteAllText($log, $record + [Environment]::NewLine)
+    [IO.File]::WriteAllText($log, $record + [Environment]::NewLine, $utf8)
     if ($stdout) { Write-Host $stdout.TrimEnd() }
     if ($stderr) { Write-Host $stderr.TrimEnd() }
     if ($timedOut) {
         throw "freeze-thaw exceeded the $TimeoutSeconds second timeout; only child PID $processId was targeted for termination. See $log and $diagnostics"
+    }
+    if ($streamLeak) {
+        throw "freeze-thaw exited $exitCode but stdout or stderr stayed open for 10 seconds; a launched child inherited the CLI pipe. See $log"
     }
     if ($exitCode -ne 0) { throw "freeze-thaw exited $exitCode; see $log" }
     $stdout.TrimEnd()
@@ -396,6 +429,8 @@ try {
         }
         $expected += [pscustomobject]@{
             Title = [string]$window.title
+            PreviewTitle = Get-PreviewTitle ([string]$window.title)
+            Class = [string]$window.class
             Left = [int]$window.at[0]
             Top = [int]$window.at[1]
             Width = [int]$window.size[0]
@@ -432,10 +467,21 @@ try {
         throw 'thaw --dry-run did not print an already_open action'
     }
     $preview = $previewText | ConvertFrom-Json
+    if (@($preview.windows).Count -ne $expected.Count) {
+        throw "Expected $($expected.Count) dry-run rows, found $(@($preview.windows).Count)"
+    }
     foreach ($want in $expected) {
-        $row = @($preview.windows | Where-Object { $_.title -ceq $want.Title })
-        if ($row.Count -ne 1 -or $row[0].action -cne 'already_open') {
-            throw "Expected one already_open dry-run row for '$($want.Title)'"
+        $row = @($preview.windows | Where-Object {
+            $_.action -ceq 'already_open' -and
+            $_.title -ceq $want.PreviewTitle -and
+            $_.class -ceq $want.Class -and
+            [int]$_.at[0] -eq $want.Left -and
+            [int]$_.at[1] -eq $want.Top -and
+            [int]$_.size[0] -eq $want.Width -and
+            [int]$_.size[1] -eq $want.Height
+        })
+        if ($row.Count -ne 1) {
+            throw "Expected one already_open dry-run row matching the preview title, class, and saved geometry for '$($want.Title)'"
         }
     }
     [IO.File]::WriteAllText((Join-Path $logs 'windows-result.txt'), "PASS: two Notepad windows froze, thawed, and reported already_open.`n")
@@ -460,4 +506,6 @@ try {
     } else {
         Remove-Item Env:FREEZE_THAW_TRACE_RESTORE -ErrorAction SilentlyContinue
     }
+    [Console]::OutputEncoding = $previousConsoleOutputEncoding
+    $OutputEncoding = $previousOutputEncoding
 }

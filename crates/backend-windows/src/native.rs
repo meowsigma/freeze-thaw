@@ -15,7 +15,7 @@ use std::{
     env, io,
     mem::size_of,
     path::Path,
-    process::Command,
+    process::{Command, Stdio},
     ptr::{null, null_mut},
     thread,
     time::{Duration, Instant},
@@ -574,8 +574,15 @@ impl Windows {
             .map(|w| w.address)
             .collect::<HashSet<_>>();
         trace_restore(format_args!("launching {:?} for {:?}", exe, w.title));
+        // Detached GUI applications must not keep a caller's redirected
+        // stdout/stderr open after freeze-thaw itself exits. Besides hanging
+        // scripts that capture our output, inherited handles would make the
+        // parent appear alive until the GUI application closed.
         let mut child = Command::new(exe)
             .args(&argv[1..])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
             .spawn()
             .with_context(|| format!("launching {exe}"))?;
         let five_seconds = Instant::now() + Duration::from_secs(5);
