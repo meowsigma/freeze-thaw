@@ -140,7 +140,7 @@ verify_accessibility_denial() {
 
 make_seed_snapshot() {
   local source=$1
-  python3 - "$source" "$token" "$seed_snapshot" "$seed_expected" <<'PY'
+  python3 - "$source" "$token" "$document_one" "$document_two" "$seed_snapshot" "$seed_expected" <<'PY'
 import copy
 import json
 import sys
@@ -148,8 +148,12 @@ from pathlib import Path
 
 source = Path(sys.argv[1])
 token = sys.argv[2]
-output = Path(sys.argv[3])
-expected_output = Path(sys.argv[4])
+documents = {
+    f'{token}-0-Ω.txt': Path(sys.argv[3]).resolve(),
+    f'{token}-1-Ω.txt': Path(sys.argv[4]).resolve(),
+}
+output = Path(sys.argv[5])
+expected_output = Path(sys.argv[6])
 with source.open(encoding='utf-8') as handle:
     snapshot = json.load(handle)
 needles = [f'{token}-0-Ω.txt', f'{token}-1-Ω.txt']
@@ -167,6 +171,9 @@ for needle in needles:
         raise SystemExit(f'captured smoke window is not TextEdit: {row!r}')
     if not isinstance(row.get('pid'), int) or row['pid'] <= 0:
         raise SystemExit(f'captured TextEdit window lacks a usable PID: {row!r}')
+    document_path = row.get('document_path')
+    if not isinstance(document_path, str) or Path(document_path).resolve() != documents[needle]:
+        raise SystemExit(f'captured TextEdit document path differs for {needle!r}: {row!r}')
     row.update(placements[needle])
     targets.append(row)
 pids = {row['pid'] for row in targets}
@@ -177,7 +184,14 @@ seed['name'] = 'desktop-smoke-position-seed'
 seed['windows'] = targets
 output.write_text(json.dumps(seed, indent=2), encoding='utf-8')
 expected = [
-    {'title': row['title'], 'class': row['class'], 'at': row['at'], 'size': row['size'], 'pid': row['pid']}
+    {
+        'title': row['title'],
+        'class': row['class'],
+        'at': row['at'],
+        'size': row['size'],
+        'pid': row['pid'],
+        'document_path': row['document_path'],
+    }
     for row in targets
 ]
 expected_output.write_text(json.dumps(expected, indent=2), encoding='utf-8')
@@ -218,6 +232,8 @@ for row in rows:
         raise SystemExit(f'captured TextEdit window lacks a usable PID: {row!r}')
     if not isinstance(row.get('at'), list) or not isinstance(row.get('size'), list):
         raise SystemExit(f'captured TextEdit row lacks geometry: {row!r}')
+    if row.get('document_path') != wanted.get('document_path'):
+        raise SystemExit(f'captured TextEdit document path changed: expected {wanted!r}, got {row!r}')
     saved = wanted['at'] + wanted['size']
     observed = row['at'] + row['size']
     if len(observed) != 4 or any(abs(a - b) > 32 for a, b in zip(saved, observed)):
@@ -233,7 +249,14 @@ target['name'] = 'desktop-smoke'
 target['windows'] = actual
 target_path.write_text(json.dumps(target, indent=2), encoding='utf-8')
 expected = [
-    {'title': row['title'], 'class': row['class'], 'at': row['at'], 'size': row['size'], 'pid': row['pid']}
+    {
+        'title': row['title'],
+        'class': row['class'],
+        'at': row['at'],
+        'size': row['size'],
+        'pid': row['pid'],
+        'document_path': row['document_path'],
+    }
     for row in actual
 ]
 expected_path.write_text(json.dumps(expected, indent=2), encoding='utf-8')
@@ -262,12 +285,17 @@ if not plan.get('source', {}).get('file'):
 rows = plan.get('windows')
 if not isinstance(rows, list) or len(rows) != len(expected):
     raise SystemExit(f'dry-run expected {len(expected)} rows, got {rows!r}')
+if any('document_path' in row for row in rows):
+    raise SystemExit('dry-run exposed a saved document_path field')
+public_plan = json.dumps(plan, ensure_ascii=False)
 # DesktopPlan intentionally emits a privacy-safe 64-character display title.
 # These fixture titles contain no URL, so whitespace normalization plus truncation
 # exactly mirrors the public preview without requiring its private full title.
 def preview_title(title):
     return ' '.join(title.split())[:64]
 for saved in expected:
+    if saved['document_path'] in public_plan:
+        raise SystemExit('dry-run leaked a saved document path')
     matches = [
         row for row in rows
         if row.get('action') == wanted_action
@@ -329,6 +357,8 @@ for row in rows:
         raise SystemExit(f'restored unexpected title: {row!r}')
     if row.get('class') != saved['class']:
         raise SystemExit(f'restored class changed: expected {saved!r}, got {row!r}')
+    if row.get('document_path') != saved['document_path']:
+        raise SystemExit(f'restored document path changed: expected {saved!r}, got {row!r}')
     observed = row.get('at', []) + row.get('size', [])
     wanted = saved['at'] + saved['size']
     if len(observed) != 4 or any(abs(a - b) > 32 for a, b in zip(wanted, observed)):

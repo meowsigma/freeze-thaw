@@ -3,6 +3,8 @@ use clap::{Parser, Subcommand};
 #[cfg(any(target_os = "macos", windows))]
 use freeze_thaw_core::store::load;
 use freeze_thaw_core::{model::Snapshot, store::Store};
+#[cfg(windows)]
+use freeze_thaw_windows::Windows;
 use std::{env, path::PathBuf};
 
 #[derive(Parser)]
@@ -73,6 +75,11 @@ fn ws_id(v: &str) -> std::result::Result<i32, String> {
         .ok_or_else(|| format!("invalid workspace ID: {v}"))
 }
 fn main() -> Result<()> {
+    // Do this before CLI parsing or platform setup can reach a spawn. On
+    // Windows, `Command` otherwise passes any inheritable parent pipe to GUI
+    // children even when their configured stdin/stdout/stderr are null.
+    #[cfg(windows)]
+    Windows::prevent_stdio_handle_inheritance()?;
     let cli = Cli::parse();
     let root = cli
         .state_dir

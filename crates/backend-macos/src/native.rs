@@ -16,6 +16,7 @@ use core_foundation_sys::{
         CFStringCreateWithBytes, CFStringGetCString, CFStringGetTypeID, CFStringRef,
         kCFStringEncodingUTF8,
     },
+    url::{CFURLGetString, CFURLGetTypeID},
 };
 use freeze_thaw_core::{
     backend::{Backend, Placement},
@@ -229,7 +230,26 @@ fn ax_standard(ax: CFTypeRef) -> bool {
         && ax_text(ax, "AXSubrole").as_deref() == Some("AXStandardWindow")
 }
 
-fn ax_title_for_rect(pid: i32, rect: Rect) -> Option<String> {
+struct AxWindow {
+    title: String,
+    document_path: Option<String>,
+}
+
+fn ax_document_path(element: CFTypeRef) -> Option<String> {
+    ["AXDocument", "AXURL"].into_iter().find_map(|attribute| {
+        let value = ax_attr(element, attribute)?;
+        let text = if unsafe { CFGetTypeID(value.0) == CFStringGetTypeID() } {
+            as_string(value.0)
+        } else if unsafe { CFGetTypeID(value.0) == CFURLGetTypeID() } {
+            as_string(unsafe { CFURLGetString(value.0.cast()) }.cast())
+        } else {
+            None
+        }?;
+        super::document_path_from_file_url(&text)
+    })
+}
+
+fn ax_window_for_rect(pid: i32, rect: Rect) -> Option<AxWindow> {
     let app = Owned::new(unsafe { AXUIElementCreateApplication(pid) })?;
     let list = ax_attr(app.0, "AXWindows")?;
     let mut matches = array_values(&list).filter(|&ax| ax_matches_rect(ax, rect));
@@ -237,7 +257,10 @@ fn ax_title_for_rect(pid: i32, rect: Rect) -> Option<String> {
     if matches.next().is_some() || !ax_standard(first) {
         return None;
     }
-    ax_text(first, "AXTitle")
+    Some(AxWindow {
+        title: ax_text(first, "AXTitle")?,
+        document_path: ax_document_path(first),
+    })
 }
 
 fn rect_for(w: &Window) -> Rect {
@@ -467,6 +490,24 @@ impl MacOs {
         let browser_profile = targets
             .iter()
             .any(|target| target.extra.contains_key("browser_root"));
+        let document_paths = targets
+            .iter()
+            .filter_map(|target| target.document_path.as_deref())
+            .collect::<std::collections::BTreeSet<_>>();
+        if !browser_profile && !document_paths.is_empty() {
+            // Opening named documents works whether the app is running or not.
+            // Launch Services reuses an existing instance, avoiding duplicates,
+            // while a fresh instance receives the documents rather than relying
+            // on its optional state-restoration preference.
+            let was_running = launch::is_running(bundle)?;
+            launch::documents(bundle, &document_paths.into_iter().collect::<Vec<_>>())?;
+            if !was_running && targets.iter().any(|target| target.document_path.is_none()) {
+                // Keep the legacy bare-app launch for other windows in a mixed
+                // group. It is not used for document-backed-only restores.
+                let _pid = launch::application(bundle, args)?;
+            }
+            return self.wait_for_group(targets, used);
+        }
         if !browser_profile && launch::is_running(bundle)? {
             // Do not ask a running non-browser app to open a replacement window:
             // its absence is reported below rather than producing a duplicate.
@@ -728,12 +769,12 @@ impl Backend for MacOs {
                 {
                     return None;
                 }
-                let title = if trusted {
-                    ax_title_for_rect(pid, rect)
-                } else {
-                    as_string(get(unsafe { kCGWindowName }))
-                }
-                .unwrap_or_default();
+                let ax_window = trusted.then(|| ax_window_for_rect(pid, rect)).flatten();
+                let title = ax_window
+                    .as_ref()
+                    .map(|window| window.title.clone())
+                    .or_else(|| as_string(get(unsafe { kCGWindowName })))
+                    .unwrap_or_default();
                 let monitor = displays
                     .iter()
                     .enumerate()
@@ -770,6 +811,7 @@ impl Backend for MacOs {
                     monitor_name: monitor
                         .map_or_else(String::new, |(_, (id, _))| monitor_name(*id)),
                     cmd: Some(vec![exe.to_owned()]),
+                    document_path: ax_window.and_then(|window| window.document_path),
                     extra,
                     ..Window::default()
                 })

@@ -24,6 +24,12 @@ pub struct Window {
     pub shell_cmd: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
+    /// Local document backing this window, when a platform can identify one.
+    ///
+    /// Snapshots are private state. Deliberately keep this out of thaw previews
+    /// so document paths are not exposed by diagnostic output.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub document_path: Option<String>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
 }
@@ -65,4 +71,27 @@ pub fn sort_windows(wins: &mut [Window]) {
 }
 fn unknown_monitor() -> i32 {
     -1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Window;
+
+    #[test]
+    fn document_path_round_trips_without_changing_old_snapshots() {
+        let old: Window = serde_json::from_str(
+            r#"{"class":"TextEdit","title":"Untitled","floating":true,"at":[1,2],"size":[3,4],"workspace":1}"#,
+        )
+        .unwrap();
+        assert_eq!(old.document_path, None);
+
+        let window = Window {
+            document_path: Some("/Users/example/Notes/plan Ω.txt".into()),
+            ..old
+        };
+        let json = serde_json::to_value(&window).unwrap();
+        assert_eq!(json["document_path"], "/Users/example/Notes/plan Ω.txt");
+        let restored: Window = serde_json::from_value(json).unwrap();
+        assert_eq!(restored.document_path, window.document_path);
+    }
 }

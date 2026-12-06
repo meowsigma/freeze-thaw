@@ -23,7 +23,10 @@ use std::{
 use windows_sys::{
     Wdk::System::Threading::NtQueryInformationProcess,
     Win32::{
-        Foundation::{CloseHandle, HANDLE, HWND, LPARAM, LocalFree, RECT, UNICODE_STRING},
+        Foundation::{
+            CloseHandle, HANDLE, HANDLE_FLAG_INHERIT, HWND, INVALID_HANDLE_VALUE, LPARAM,
+            LocalFree, RECT, SetHandleInformation, UNICODE_STRING,
+        },
         Graphics::{
             Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute},
             Gdi::{
@@ -31,8 +34,11 @@ use windows_sys::{
                 MONITORINFOEXW, MonitorFromWindow,
             },
         },
-        System::Threading::{
-            OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+        System::{
+            Console::{GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE},
+            Threading::{
+                OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+            },
         },
         UI::{
             HiDpi::{
@@ -537,6 +543,30 @@ fn set_position(hwnd: HWND, at: [i32; 2], size: [i32; 2], deadline: Instant) -> 
 }
 
 impl Windows {
+    /// Prevent GUI children from retaining redirected CLI pipes.
+    ///
+    /// Rust's Windows `Command` starts a process with inheritable handles, so
+    /// assigning null child stdio does not block unrelated inheritable handles
+    /// received by this CLI from its parent. Clear the inherit bit before any
+    /// backend can spawn an app; this protects normal app and browser launches.
+    pub fn prevent_stdio_handle_inheritance() -> Result<()> {
+        for (name, standard_handle) in [
+            ("stdin", STD_INPUT_HANDLE),
+            ("stdout", STD_OUTPUT_HANDLE),
+            ("stderr", STD_ERROR_HANDLE),
+        ] {
+            let handle = unsafe { GetStdHandle(standard_handle) };
+            if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+                continue;
+            }
+            if unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) } == 0 {
+                return Err(io::Error::last_os_error())
+                    .with_context(|| format!("preventing {name} handle inheritance"));
+            }
+        }
+        Ok(())
+    }
+
     fn launch_argv(w: &Window) -> Result<Vec<String>> {
         let (exe, args) = w
             .cmd
@@ -566,6 +596,9 @@ impl Windows {
         argv: &[String],
         deadline: Instant,
     ) -> Result<Option<Window>> {
+        // The CLI does this at startup. Repeat it for direct Backend callers;
+        // clearing the bit is idempotent and protects both app and browser paths.
+        Self::prevent_stdio_handle_inheritance()?;
         ensure_deadline(deadline, "launch")?;
         let exe = &argv[0];
         let prior = self
@@ -574,10 +607,10 @@ impl Windows {
             .map(|w| w.address)
             .collect::<HashSet<_>>();
         trace_restore(format_args!("launching {:?} for {:?}", exe, w.title));
-        // Detached GUI applications must not keep a caller's redirected
-        // stdout/stderr open after freeze-thaw itself exits. Besides hanging
-        // scripts that capture our output, inherited handles would make the
-        // parent appear alive until the GUI application closed.
+        // Null stdio keeps the launched app detached from the CLI's standard
+        // streams. The inheritable bit on the original parent streams was also
+        // cleared before this call, so Rust's Windows process creation cannot
+        // copy redirected PowerShell pipes through to GUI apps or browsers.
         let mut child = Command::new(exe)
             .args(&argv[1..])
             .stdin(Stdio::null())

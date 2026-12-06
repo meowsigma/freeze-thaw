@@ -138,8 +138,13 @@ mod tests {
             title: title.into(),
             ..Window::default()
         };
+        let launch = Window {
+            title: "Launch".into(),
+            document_path: Some("/Users/example/private-plan.txt".into()),
+            ..Window::default()
+        };
         let plan = DesktopPlan::build(
-            &[w("Keep"), w("Launch"), w("")],
+            &[w("Keep"), launch, w("")],
             vec![w("Keep")],
             vec![Some(0), None, None],
             |window| {
@@ -158,5 +163,6 @@ mod tests {
             json!(["example", "<example.test: redacted URL>"])
         );
         assert_eq!(view["windows"][2]["action"], "cannot_relaunch");
+        assert!(!view.to_string().contains("/Users/example/private-plan.txt"));
     }
 }

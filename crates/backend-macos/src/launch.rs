@@ -8,6 +8,8 @@ use core_foundation_sys::{
 };
 use std::{
     ffi::{CStr, c_char, c_void},
+    path::Path,
+    process::{Command, Stdio},
     ptr::null,
 };
 
@@ -80,6 +82,29 @@ pub(super) fn application(bundle: &str, args: &[String]) -> Result<u32> {
     };
     ensure!(pid > 0, "no process ID returned for {bundle}");
     Ok(pid as u32)
+}
+
+/// Ask Launch Services to open saved local documents in this application.
+/// `open -a` reuses an existing app instance and launches one if absent, so a
+/// document restore never depends on the app's window-restoration preference.
+pub(super) fn documents(bundle: &str, documents: &[&str]) -> Result<()> {
+    ensure!(!documents.is_empty(), "no saved documents to open");
+    ensure!(
+        documents
+            .iter()
+            .all(|document| Path::new(document).is_absolute()),
+        "saved document path is not absolute"
+    );
+    Command::new("/usr/bin/open")
+        .arg("-a")
+        .arg(bundle)
+        .args(documents)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("could not ask macOS to open saved document")?;
+    Ok(())
 }
 
 /// Return whether Launch Services already has a process for this bundle.
