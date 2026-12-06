@@ -1,0 +1,99 @@
+name: Desktop smoke
+
+on: [push, pull_request]
+
+permissions: {}
+
+env:
+  RUSTUP_TOOLCHAIN: "1.99.1"
+
+jobs:
+  desktop-smoke:
+    name: desktop-smoke (${{ matrix.os }})
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          persist-credentials: false
+      - name: Install pinned Rust
+        shell: bash
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+      - name: Build native release binary
+        shell: bash
+        run: cargo build --locked --release -p freeze-thaw
+
+      - name: Test local installer in Windows PowerShell 5.1
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:RUNNER_TEMP 'freeze-thaw-desktop-smoke'
+          $assets = Join-Path $root 'assets'
+          New-Item -ItemType Directory -Force -Path $assets | Out-Null
+          $asset = 'freeze-thaw-x86_64-pc-windows-msvc.exe'
+          Copy-Item -LiteralPath 'target/release/freeze-thaw.exe' -Destination (Join-Path $assets $asset)
+          $builtVersion = @(& (Join-Path $assets $asset) --version 2>&1 | Out-String)
+          if (($builtVersion -join "`n") -notmatch '([0-9]+[.][0-9]+[.][0-9]+(?:[-+][0-9A-Za-z.-]+)?)') { throw "Could not identify built CLI version: $builtVersion" }
+          $expectedVersion = "v$($Matches[1])"
+          Write-Host "Testing installer with local asset version $expectedVersion"
+          $hash = (Get-FileHash -LiteralPath (Join-Path $assets $asset) -Algorithm SHA256).Hash.ToLowerInvariant()
+          [IO.File]::WriteAllText((Join-Path $assets "$asset.sha256"), "$hash  $asset`n", [Text.Encoding]::ASCII)
+          $legacy = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+          $version = & $legacy -NoLogo -NoProfile -NonInteractive -Command '$PSVersionTable.PSVersion.ToString()'
+          Write-Host "powershell.exe version: $version"
+          if ($version -notmatch '^5\.1\.') { throw "Expected Windows PowerShell 5.1, got $version" }
+          & $legacy -NoLogo -NoProfile -NonInteractive -File .\tests\install-windows.ps1 -AssetDir $assets -ExpectedVersion $expectedVersion
+          if ($LASTEXITCODE -ne 0) { throw "Windows PowerShell 5.1 installer test failed: $LASTEXITCODE" }
+
+      - name: Windows Win32 freeze/thaw runtime smoke
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & .\tests\desktop-smoke-windows.ps1 `
+            -Binary (Join-Path $PWD 'target\release\freeze-thaw.exe') `
+            -WorkRoot (Join-Path $env:RUNNER_TEMP 'freeze-thaw-desktop-smoke')
+
+      - name: macOS TextEdit denial-path runtime smoke
+        if: runner.os == 'macOS'
+        shell: bash
+        run: bash tests/desktop-smoke-macos.sh "$PWD/target/release/freeze-thaw" "$RUNNER_TEMP/freeze-thaw-desktop-smoke"
+
+      - name: Run isolated Hyprland e2e when runner prerequisites exist
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/freeze-thaw-desktop-smoke"
+          mkdir -p "$root"
+          export TMPDIR="$RUNNER_TEMP"
+          missing=()
+          for command in Hyprland hyprctl foot python3; do
+            command -v "$command" >/dev/null 2>&1 || missing+=("command:$command")
+          done
+          [[ -x /usr/lib/chromium/chromium ]] || missing+=("file:/usr/lib/chromium/chromium")
+          [[ -x "$TMPDIR/wl-weston/usr/bin/weston" ]] || missing+=("file:$TMPDIR/wl-weston/usr/bin/weston")
+          [[ -f "$TMPDIR/wl-weston-compat.so" ]] || missing+=("file:$TMPDIR/wl-weston-compat.so")
+          if ((${#missing[@]})); then
+            printf 'SKIP: nested Hyprland e2e needs prebuilt isolated prerequisites that ubuntu-latest does not provide: %s\n' "${missing[*]}" \
+              | tee "$root/ubuntu-e2e-skip.txt"
+            exit 0
+          fi
+          export FREEZE_THAW_BIN="$PWD/target/release/freeze-thaw"
+          python3 -u tests/e2e/nested.py parity 2>&1 | tee "$root/ubuntu-e2e.log"
+
+      - name: Upload desktop smoke evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: desktop-smoke-${{ matrix.os }}
+          path: ${{ runner.temp }}/freeze-thaw-desktop-smoke
+          if-no-files-found: warn
+          retention-days: 7

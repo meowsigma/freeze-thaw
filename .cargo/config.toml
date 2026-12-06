@@ -1,0 +1,4 @@
+# Ship the Windows x64 release with the MSVC CRT linked into the executable.
+# This avoids requiring a separately installed VCRUNTIME140.dll on a fresh PC.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-Ctarget-feature=+crt-static"]

@@ -30,15 +30,15 @@ On Linux, `sh ./install.sh --version vX.Y.Z --systemd` installs the optional use
 
 ### Windows
 
-In a normal, non-admin session, use current **PowerShell 7** (`pwsh`) with HTTPS/TLS 1.2 or newer:
+In a normal, non-admin session, use **Windows PowerShell 5.1** (`powershell.exe`) or current **PowerShell 7** (`pwsh`). The installer enables TLS 1.2 for Windows PowerShell 5.1 when needed. Replace `vX.Y.Z` below with the reviewed released tag; published `v0.1.2` predates this PowerShell 5.1 installer update.
 
 ```powershell
-Invoke-WebRequest https://raw.githubusercontent.com/meowsigma/freeze-thaw/v0.1.0/install.ps1 -OutFile install.ps1
+Invoke-WebRequest https://raw.githubusercontent.com/meowsigma/freeze-thaw/vX.Y.Z/install.ps1 -OutFile install.ps1
 # Review install.ps1 before running it.
-.\install.ps1 -Version v0.1.0
+.\install.ps1 -Version vX.Y.Z
 ```
 
-Pin both references as above. The script is not Authenticode-signed; if your execution policy blocks it, follow your organization’s approved installation route rather than bypassing policy. The script installs in `%LOCALAPPDATA%\Programs\freeze-thaw` and adds the directory to your user `PATH`. If existing apps don’t pick up the change, sign out and back in. `-Autosave` registers an interactive-only task. `.\install.ps1 -Uninstall` removes managed files, PATH entry and task without removing snapshots. See [Windows testing](docs/testing-windows.md).
+Pin both references as above. Neither the script nor the current Windows binary is Authenticode-signed; SmartScreen, Defender, or organization policy can block an unfamiliar download. If policy blocks it, follow your organization’s approved installation route rather than bypassing policy. The script installs in `%LOCALAPPDATA%\Programs\freeze-thaw` and adds the directory to your user `PATH`. If existing apps don’t pick up the change, sign out and back in. `-Autosave` registers an interactive-only task. `.\install.ps1 -Uninstall` removes managed files, PATH entry and task without removing snapshots. See [Windows testing](docs/testing-windows.md).
 
 ### Verify release provenance
 

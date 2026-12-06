@@ -14,7 +14,12 @@ param(
     $pathMarker = Join-Path $dir '.freeze-thaw-path'
     $taskMarker = Join-Path $dir '.freeze-thaw-autosave'
     $task = 'Freeze-Thaw Autosave'
-    if ($PSVersionTable.PSVersion.Major -lt 7) { throw 'Use a current PowerShell 7 (pwsh) with HTTPS/TLS 1.2+' }
+    if ($PSVersionTable.PSVersion -lt [Version]'5.1') { throw 'Windows PowerShell 5.1 or PowerShell 7+ is required' }
+    # Windows PowerShell 5.1 can otherwise inherit legacy TLS defaults. PowerShell 7
+    # accepts this assignment too, while using its own HTTP stack.
+    try {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    } catch {}
     $reg = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')
     try {
         $hasPath = $reg.GetValueNames() -contains 'Path'
@@ -23,7 +28,11 @@ param(
         $userPath = [string]$reg.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
         function PathKey([string]$entry) {
             $value = [Environment]::ExpandEnvironmentVariables($entry.Trim().Trim('"'))
-            if (![IO.Path]::IsPathFullyQualified($value)) { return $value }
+            # IsPathFullyQualified is absent from the .NET Framework used by
+            # Windows PowerShell 5.1. A drive-relative path (C:foo) must not be
+            # normalized against the installer's current directory.
+            $driveRelative = $value -match '^[A-Za-z]:' -and ($value.Length -eq 2 -or ($value[2] -ne [char]92 -and $value[2] -ne '/'))
+            if (![IO.Path]::IsPathRooted($value) -or $driveRelative) { return $value }
             try { [IO.Path]::GetFullPath($value).TrimEnd('\', '/') } catch { $value }
         }
         $dirKey = PathKey $dir
@@ -113,7 +122,7 @@ param(
                 }
                 $apiAvailable = $false
                 try {
-                    $metadata = Invoke-RestMethod -Uri "$api/repos/$repo/releases/$release" -Headers $headers `
+                    $metadata = Invoke-RestMethod -UseBasicParsing -Uri "$api/repos/$repo/releases/$release" -Headers $headers `
                         -MaximumRedirection 0 -TimeoutSec 15 -Verbose:$false -Debug:$false
                     $apiAvailable = $true
                 } catch {
@@ -136,10 +145,10 @@ param(
                 } else {
                     Write-Warning "GitHub API digest unavailable for $asset; using its .sha256 sidecar (weaker integrity check)."
                     $checksum = Join-Path $tmp "$asset.sha256"
-                    Invoke-WebRequest -Uri "$url.sha256" -OutFile $checksum
+                    Invoke-WebRequest -UseBasicParsing -Uri "$url.sha256" -OutFile $checksum
                     $expected = (Get-Content -LiteralPath $checksum -Raw).Trim() -split '\s+' | Select-Object -First 1
                 }
-                Invoke-WebRequest -Uri $url -OutFile $staged
+                Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $staged
             }
             $actual = (Get-FileHash -LiteralPath $staged -Algorithm SHA256).Hash
             if ($expected -notmatch '^[0-9a-f]{64}$' -or $expected -ne $actual) { throw 'SHA-256 mismatch; not installing' }
