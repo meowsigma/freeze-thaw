@@ -329,6 +329,10 @@ fn monitor_name(id: u32) -> String {
 }
 
 const DISPLAY_FRAME: &str = "macos_display_frame";
+/// Longest wait for one launched group's windows to appear.
+const GROUP_WAIT: Duration = Duration::from_secs(5);
+/// Upper bound on all browser-window launches in one thaw.
+const BROWSER_RESTORE_BUDGET: Duration = Duration::from_secs(15);
 const ACCESSIBILITY_GUIDANCE: &str = "Enable the terminal or app running freeze-thaw in System Settings > Privacy & Security > Accessibility, then retry.";
 
 fn frame_for(rect: Rect) -> Frame {
@@ -434,7 +438,15 @@ impl MacOs {
         targets: &[&Window],
         used: &HashSet<String>,
     ) -> Result<Vec<Option<Window>>> {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        self.wait_for_group_until(targets, used, Instant::now() + GROUP_WAIT)
+    }
+
+    fn wait_for_group_until(
+        &self,
+        targets: &[&Window],
+        used: &HashSet<String>,
+        deadline: Instant,
+    ) -> Result<Vec<Option<Window>>> {
         let mut latest = vec![None; targets.len()];
         let mut stable: Option<(Vec<Option<String>>, Instant)> = None;
         loop {
@@ -471,14 +483,18 @@ impl MacOs {
     ) -> Result<Vec<Option<Window>>> {
         let mut claimed = used.clone();
         let mut matches = Vec::with_capacity(launches.len());
+        // Each window gets up to GROUP_WAIT, but the whole browser restore is
+        // bounded so one unresponsive browser cannot stall thaw for 5 s × N.
+        let overall = Instant::now() + BROWSER_RESTORE_BUDGET;
         for (index, argv) in launches {
             let target = saved.get(*index).context("missing saved browser window")?;
             let (bundle, args) = argv.split_first().context("missing saved browser bundle")?;
             // Each saved window remains an independent `--new-window` request.
             // Launch Services and Chromium route it to one profile process.
             launch::browser_window(bundle, args)?;
+            let deadline = (Instant::now() + GROUP_WAIT).min(overall);
             let matched = self
-                .wait_for_group(&[target], &claimed)?
+                .wait_for_group_until(&[target], &claimed, deadline)?
                 .into_iter()
                 .next()
                 .unwrap_or(None);
