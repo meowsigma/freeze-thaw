@@ -107,6 +107,27 @@ pub(super) fn documents(bundle: &str, documents: &[&str]) -> Result<()> {
     Ok(())
 }
 
+/// Send one Chromium `--new-window` request to an existing profile process.
+/// `/usr/bin/open` preserves macOS single-instance semantics; Chromium routes
+/// each request to the running profile instead of starting a second instance.
+pub(super) fn browser_window(bundle: &str, args: &[String]) -> Result<()> {
+    ensure!(
+        args.iter().any(|argument| argument == "--new-window"),
+        "browser launch is missing --new-window"
+    );
+    Command::new("/usr/bin/open")
+        .arg("-a")
+        .arg(bundle)
+        .arg("--args")
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("could not ask macOS to open saved browser window")?;
+    Ok(())
+}
+
 /// Return whether Launch Services already has a process for this bundle.
 ///
 /// This is deliberately based on NSWorkspace rather than visible windows: a

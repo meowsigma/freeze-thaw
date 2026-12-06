@@ -55,6 +55,7 @@ pub struct Windows;
 
 const WINDOW_MESSAGE_TIMEOUT_MS: u32 = 250;
 const RESTORE_WINDOW_TIMEOUT: Duration = Duration::from_secs(10);
+const PLACEMENT_CONFIRM_TIMEOUT: Duration = Duration::from_secs(2);
 
 fn trace_restore(message: impl std::fmt::Display) {
     if env::var_os("FREEZE_THAW_TRACE_RESTORE").is_some() {
@@ -301,17 +302,13 @@ fn read_window(hwnd: HWND) -> Result<Option<Window>> {
     {
         return Ok(None);
     }
-    let mut args = command_line(&process).unwrap_or_default();
-    // argv[0] is process-controlled. Use the verified image path instead.
-    if !args.is_empty() {
-        args.remove(0);
-    }
-    if let Some(server_switch) = identity::com_server_switch(&args) {
+    let Some(args) = identity::capture_argv(&exe, command_line(&process).unwrap_or_default())
+    else {
         trace_restore(format_args!(
-            "skip HWND {hwnd:?} ({exe}): COM-server argument {server_switch}"
+            "skip HWND {hwnd:?} ({exe}): COM-server command line"
         ));
         return Ok(None);
-    }
+    };
     let minimized = unsafe { IsIconic(hwnd) } != 0;
     let maximized = unsafe { IsZoomed(hwnd) } != 0;
     let monitor = monitor_info(unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) });
@@ -362,7 +359,6 @@ fn read_window(hwnd: HWND) -> Result<Option<Window>> {
             extra.insert("browser_root".into(), json!(root));
         }
     }
-    args.insert(0, exe.clone());
     Ok(Some(Window {
         class: exe_key(&exe),
         title,
@@ -511,10 +507,14 @@ fn show_window_async(
 ) -> Result<()> {
     ensure_deadline(deadline, step)?;
     ensure_responsive(hwnd)?;
-    trace_restore(format_args!("{step} asynchronously for HWND {hwnd:?}"));
     // This queues the state change to another application's UI thread instead
-    // of synchronously waiting on it.
-    unsafe { ShowWindowAsync(hwnd, command) };
+    // of synchronously waiting on it. Its return reports prior visibility, not
+    // success, so final success is established by confirm_placement below.
+    let was_visible = unsafe { ShowWindowAsync(hwnd, command) } != 0;
+    trace_restore(format_args!(
+        "{step} asynchronously for HWND {hwnd:?} (previously {})",
+        if was_visible { "visible" } else { "hidden" }
+    ));
     Ok(())
 }
 
@@ -540,6 +540,72 @@ fn set_position(hwnd: HWND, at: [i32; 2], size: [i32; 2], deadline: Instant) -> 
         return Err(io::Error::last_os_error()).context("SetWindowPos");
     }
     Ok(())
+}
+
+fn normal_rect_on_screen(hwnd: HWND, placement: &WINDOWPLACEMENT) -> LayoutRect {
+    let mut rect = layout_rect(&placement.rcNormalPosition);
+    if let Some(info) = monitor_info(unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) }) {
+        let [x, y] = work_offset(&info);
+        rect.left = rect.left.saturating_add(x);
+        rect.right = rect.right.saturating_add(x);
+        rect.top = rect.top.saturating_add(y);
+        rect.bottom = rect.bottom.saturating_add(y);
+    }
+    rect
+}
+
+fn observed_show_state(hwnd: HWND, placement: &WINDOWPLACEMENT) -> geometry::ShowState {
+    if unsafe { IsIconic(hwnd) } != 0
+        || placement.showCmd == SW_SHOWMINIMIZED as u32
+        || placement.showCmd == SW_SHOWMINNOACTIVE as u32
+    {
+        geometry::ShowState::Minimized
+    } else if unsafe { IsZoomed(hwnd) } != 0 || placement.showCmd == SW_SHOWMAXIMIZED as u32 {
+        geometry::ShowState::Maximized
+    } else {
+        geometry::ShowState::Normal
+    }
+}
+
+fn confirm_placement(
+    hwnd: HWND,
+    expected: LayoutRect,
+    expected_state: geometry::ShowState,
+    deadline: Instant,
+) -> Result<()> {
+    let cap = Instant::now() + PLACEMENT_CONFIRM_TIMEOUT;
+    let confirmation_deadline = if cap < deadline { cap } else { deadline };
+    loop {
+        ensure_deadline(deadline, "confirming placement")?;
+        if unsafe { IsHungAppWindow(hwnd) } != 0 {
+            bail!("placement not applied: window is not responding");
+        }
+        let mut rect = RECT::default();
+        if unsafe { GetWindowRect(hwnd, &mut rect) } == 0 {
+            return Err(io::Error::last_os_error()).context("placement not applied: GetWindowRect");
+        }
+        let placement =
+            window_placement(hwnd).context("placement not applied: GetWindowPlacement")?;
+        let observed = geometry::PlacementObservation {
+            rect: layout_rect(&rect),
+            normal_rect: normal_rect_on_screen(hwnd, &placement),
+            show_state: observed_show_state(hwnd, &placement),
+        };
+        trace_restore(format_args!(
+            "confirm placement for HWND {hwnd:?}: rect {:?}, normal {:?}, showCmd {}",
+            observed.rect, observed.normal_rect, placement.showCmd
+        ));
+        if geometry::placement_applied(expected, expected_state, observed) {
+            return Ok(());
+        }
+        if Instant::now() >= confirmation_deadline {
+            bail!(
+                "placement not applied within {} ms",
+                PLACEMENT_CONFIRM_TIMEOUT.as_millis()
+            );
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
 }
 
 impl Windows {
@@ -834,10 +900,17 @@ impl Windows {
             .get("win32_maximized")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
+        let expected_state = if minimized {
+            geometry::ShowState::Minimized
+        } else if maximized {
+            geometry::ShowState::Maximized
+        } else {
+            geometry::ShowState::Normal
+        };
         verify_identity(hwnd, entry)?;
         // ShowWindowAsync and SWP_ASYNCWINDOWPOS only queue cross-process UI
         // work. They avoid waiting indefinitely on an application's UI thread
-        // while placement is requested.
+        // while placement is requested; confirm_placement establishes success.
         show_window_async(hwnd, SW_SHOWNOACTIVATE, deadline, "showing window")?;
         set_position(
             hwnd,
@@ -850,7 +923,7 @@ impl Windows {
         } else if maximized {
             show_window_async(hwnd, SW_SHOWMAXIMIZED, deadline, "maximizing window")?;
         }
-        Ok(())
+        confirm_placement(hwnd, resolved.rect, expected_state, deadline)
     }
 }
 
@@ -932,13 +1005,37 @@ impl Backend for Windows {
         let hwnd = handle(address)?;
         ensure_responsive(hwnd)?;
         match placement {
-            Placement::Geometry { at, size } => set_position(hwnd, at, size, deadline),
+            Placement::Geometry { at, size } => {
+                set_position(hwnd, at, size, deadline)?;
+                confirm_placement(
+                    hwnd,
+                    LayoutRect {
+                        left: at[0],
+                        top: at[1],
+                        right: at[0].saturating_add(size[0]),
+                        bottom: at[1].saturating_add(size[1]),
+                    },
+                    geometry::ShowState::Normal,
+                    deadline,
+                )
+            }
             Placement::Resize(size) => {
                 let mut rect = RECT::default();
                 if unsafe { GetWindowRect(hwnd, &mut rect) } == 0 {
                     return Err(io::Error::last_os_error()).context("GetWindowRect");
                 }
-                set_position(hwnd, [rect.left, rect.top], size, deadline)
+                set_position(hwnd, [rect.left, rect.top], size, deadline)?;
+                confirm_placement(
+                    hwnd,
+                    LayoutRect {
+                        left: rect.left,
+                        top: rect.top,
+                        right: rect.left.saturating_add(size[0]),
+                        bottom: rect.top.saturating_add(size[1]),
+                    },
+                    geometry::ShowState::Normal,
+                    deadline,
+                )
             }
             _ => bail!("Windows does not support tiling, docking, or virtual desktop placement"),
         }

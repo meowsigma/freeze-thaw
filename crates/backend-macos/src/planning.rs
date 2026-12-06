@@ -13,6 +13,47 @@ pub(crate) fn same(saved: &Window, live: &Window) -> bool {
         && !saved.title.trim().is_empty()
         && saved.class == live.class
         && saved.title == live.title
+        && match (&saved.document_path, &live.document_path) {
+            (Some(saved), Some(live)) => saved == live,
+            (None, None) => true,
+            // Do not treat a document-backed window as a title-only match.
+            _ => false,
+        }
+}
+
+/// Confirm that an Accessibility element still represents the paired document.
+///
+/// A title and CoreGraphics rect alone are not enough when documents with the
+/// same title exchanged their enumeration order between planning and placement.
+pub(crate) fn placement_document_matches(
+    target: &Window,
+    live: &Window,
+    accessibility_document: Option<&str>,
+) -> bool {
+    same(target, live)
+        && match live.document_path.as_deref() {
+            Some(document) => accessibility_document == Some(document),
+            None => accessibility_document.is_none(),
+        }
+}
+
+/// Keep a browser restore request per saved window. Chromium can route every
+/// `--new-window` request to one running profile process, so merging argv would
+/// lose window geometry and collapse repeated URLs.
+pub(crate) fn browser_window_launches(
+    entries: impl IntoIterator<Item = (usize, Vec<String>)>,
+) -> Result<Vec<(usize, Vec<String>)>, String> {
+    entries
+        .into_iter()
+        .map(|entry| {
+            entry
+                .1
+                .iter()
+                .any(|argument| argument == "--new-window")
+                .then_some(entry)
+                .ok_or_else(|| "browser launch is missing --new-window".into())
+        })
+        .collect()
 }
 
 pub(crate) fn plan(
@@ -69,6 +110,13 @@ mod tests {
         }
     }
 
+    fn document_window(title: &str, address: &str, document: &str) -> Window {
+        Window {
+            document_path: Some(document.into()),
+            ..window(title, address)
+        }
+    }
+
     #[test]
     fn retains_each_duplicate_title_when_multiplicity_matches() {
         let saved = vec![window("Report", "saved-one"), window("Report", "saved-two")];
@@ -79,6 +127,68 @@ mod tests {
         );
         assert!(matches!(plan.decisions[0], Decision::Retain(0)));
         assert!(matches!(plan.decisions[1], Decision::Retain(1)));
+    }
+
+    #[test]
+    fn pairs_same_title_documents_by_path_when_enumeration_is_swapped() {
+        let alpha = "/Users/example/alpha/Report.txt";
+        let beta = "/Users/example/beta/Report.txt";
+        let saved = vec![
+            document_window("Report.txt", "saved-alpha", alpha),
+            document_window("Report.txt", "saved-beta", beta),
+        ];
+        let live = vec![
+            document_window("Report.txt", "live-beta", beta),
+            document_window("Report.txt", "live-alpha", alpha),
+        ];
+        let plan = plan(&saved, live.clone(), |_| {
+            panic!("both documents are already open")
+        });
+
+        assert!(matches!(plan.decisions[0], Decision::Retain(1)));
+        assert!(matches!(plan.decisions[1], Decision::Retain(0)));
+        assert!(placement_document_matches(&saved[0], &live[1], Some(alpha)));
+        assert!(!placement_document_matches(&saved[0], &live[1], Some(beta)));
+    }
+
+    #[test]
+    fn title_fallback_requires_both_windows_to_lack_a_document() {
+        let no_document = window("Report", "live");
+        let saved_document = document_window("Report", "saved", "/Users/example/Report");
+        assert!(!same(&saved_document, &no_document));
+        assert!(same(&window("Report", "saved"), &no_document));
+    }
+
+    #[test]
+    fn browser_window_launches_preserve_repeated_urls_across_windows() {
+        let shared = "https://example.test/shared";
+        let launches = browser_window_launches([
+            (
+                3,
+                vec![
+                    "--user-data-dir=/tmp/profile".into(),
+                    "--new-window".into(),
+                    shared.into(),
+                    "https://example.test/one".into(),
+                ],
+            ),
+            (
+                8,
+                vec![
+                    "--user-data-dir=/tmp/profile".into(),
+                    "--new-window".into(),
+                    shared.into(),
+                    "https://example.test/two".into(),
+                ],
+            ),
+        ])
+        .unwrap();
+
+        assert_eq!(launches.len(), 2);
+        assert_eq!(launches[0].0, 3);
+        assert_eq!(launches[1].0, 8);
+        assert_eq!(launches[0].1[2], shared);
+        assert_eq!(launches[1].1[2], shared);
     }
 
     #[test]

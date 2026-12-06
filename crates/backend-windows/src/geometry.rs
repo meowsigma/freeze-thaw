@@ -22,6 +22,44 @@ impl Rect {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ShowState {
+    Normal,
+    Minimized,
+    Maximized,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct PlacementObservation {
+    /// `GetWindowRect` in physical screen coordinates.
+    pub(super) rect: Rect,
+    /// `GetWindowPlacement.rcNormalPosition`, translated to screen coordinates.
+    pub(super) normal_rect: Rect,
+    pub(super) show_state: ShowState,
+}
+
+/// Cross-process positioning is asynchronous. Only claim success after the
+/// final rect and requested show state are both observable.
+pub(super) fn placement_applied(
+    expected: Rect,
+    expected_state: ShowState,
+    actual: PlacementObservation,
+) -> bool {
+    const TOLERANCE: i32 = 8;
+    let close = |a: i32, b: i32| a.abs_diff(b) <= TOLERANCE as u32;
+    let rect = match expected_state {
+        ShowState::Normal => actual.rect,
+        // A minimized/maximized window's visible rect is not its saved normal
+        // geometry, so compare the normal placement returned by Win32 instead.
+        ShowState::Minimized | ShowState::Maximized => actual.normal_rect,
+    };
+    actual.show_state == expected_state
+        && close(expected.left, rect.left)
+        && close(expected.top, rect.top)
+        && close(expected.right, rect.right)
+        && close(expected.bottom, rect.bottom)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct MonitorGeometry {
     pub name: String,
@@ -239,5 +277,52 @@ mod tests {
         assert_eq!(resolved.rect.top, 0);
         assert_eq!(resolved.rect.right, 64);
         assert_eq!(resolved.rect.bottom, 2000);
+    }
+
+    #[test]
+    fn queued_placement_requires_final_geometry_and_show_state() {
+        let expected = rect(100, 200, 500, 600);
+        let normal = PlacementObservation {
+            rect: expected,
+            normal_rect: expected,
+            show_state: ShowState::Normal,
+        };
+        assert!(placement_applied(expected, ShowState::Normal, normal));
+        assert!(!placement_applied(
+            expected,
+            ShowState::Normal,
+            PlacementObservation {
+                rect: rect(109, 200, 509, 600),
+                ..normal
+            }
+        ));
+        assert!(!placement_applied(
+            expected,
+            ShowState::Normal,
+            PlacementObservation {
+                show_state: ShowState::Minimized,
+                ..normal
+            }
+        ));
+        let minimized = PlacementObservation {
+            rect: rect(-32_000, -32_000, -31_900, -31_900),
+            normal_rect: expected,
+            show_state: ShowState::Minimized,
+        };
+        assert!(placement_applied(expected, ShowState::Minimized, minimized));
+        let maximized = PlacementObservation {
+            rect: rect(0, 0, 1_920, 1_080),
+            normal_rect: expected,
+            show_state: ShowState::Maximized,
+        };
+        assert!(placement_applied(expected, ShowState::Maximized, maximized));
+        assert!(!placement_applied(
+            expected,
+            ShowState::Minimized,
+            PlacementObservation {
+                normal_rect: rect(100, 200, 509, 600),
+                ..minimized
+            }
+        ));
     }
 }

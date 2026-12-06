@@ -66,6 +66,14 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace
+      - name: Verify release-version contract
+        if: runner.os == 'Linux'
+        run: sh tests/test-release-version-contract.sh
+      - name: Exercise Linux mock-IPC and no-compositor regressions
+        if: runner.os == 'Linux'
+        run: |
+          cargo build --locked -p freeze-thaw
+          python3 tests/e2e/linux-core.py
   installers:
     permissions:
       contents: read

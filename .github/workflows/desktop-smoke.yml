@@ -66,6 +66,13 @@ jobs:
         shell: bash
         run: bash tests/desktop-smoke-macos.sh "$PWD/target/release/freeze-thaw" "$RUNNER_TEMP/freeze-thaw-desktop-smoke"
 
+      - name: Linux mock-IPC core regressions
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          FREEZE_THAW_BIN: ${{ github.workspace }}/target/release/freeze-thaw
+        run: python3 -u tests/e2e/linux-core.py
+
       - name: Run isolated Hyprland e2e when runner prerequisites exist
         if: runner.os == 'Linux'
         shell: bash

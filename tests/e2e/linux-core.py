@@ -36,7 +36,8 @@ class LinuxCore(unittest.TestCase):
         self.sock.bind(str(path))
         self.sock.listen()
         self.sock.settimeout(0.1)
-        self.reply = {b'j/clients': [], b'j/monitors': [dict(id=0, name='TEST', x=0, y=0,
+        self.reply = {b'j/version': dict(tag='test'), b'j/clients': [],
+                      b'j/monitors': [dict(id=0, name='TEST', x=0, y=0,
                       focused=True, activeWorkspace=dict(id=2))]}
         self.requests = []
         self.stop = threading.Event()
@@ -47,7 +48,7 @@ class LinuxCore(unittest.TestCase):
     def cleanup(self):
         self.stop.set()
         self.thread.join()
-        self.assertLessEqual(set(self.requests), {b'j/clients', b'j/monitors'})
+        self.assertLessEqual(set(self.requests), {b'j/version', b'j/clients', b'j/monitors'})
 
     def serve(self):
         while not self.stop.is_set():
@@ -237,6 +238,21 @@ exit 92
         self.assertIn('XDG_CURRENT_DESKTOP=GNOME', p.stderr)
         self.assertIn('WAYLAND_DISPLAY=wayland-0', p.stderr)
         self.assertIn('DISPLAY=:0', p.stderr)
+        self.assertFalse(state.exists(), p.stderr)
+
+    def test_stale_hyprland_socket_preflight_does_not_initialize_state(self):
+        state = self.root / 'uninitialized-state'
+        signature = 'stale'
+        path = self.root / 'hypr' / signature / '.socket.sock'
+        path.parent.mkdir(parents=True)
+        stale = socket.socket(socket.AF_UNIX)
+        stale.bind(str(path))
+        stale.close()
+        env = dict(self.env, HYPRLAND_INSTANCE_SIGNATURE=signature)
+        p = subprocess.run([BIN, '--state-dir', state, 'freeze'], env=env,
+                           capture_output=True, text=True, timeout=10)
+        self.assertNotEqual(p.returncode, 0, p.stdout)
+        self.assertIn('preflighting Hyprland IPC', p.stderr)
         self.assertFalse(state.exists(), p.stderr)
 
     def test_malformed_monitor_telemetry_fails_preview(self):

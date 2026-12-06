@@ -403,23 +403,6 @@ impl MacOs {
         format!("{bundle}\u{1f}{root}\u{1f}{profile}")
     }
 
-    fn merge_browser_argv(current: &mut Vec<String>, candidate: &[String]) {
-        let Some(marker) = candidate.iter().position(|arg| arg == "--new-window") else {
-            return;
-        };
-        if !current.iter().any(|arg| arg == "--new-window") {
-            *current = candidate.to_vec();
-            return;
-        }
-        // Every item after --new-window came from the captured, allow-listed
-        // browser URL list. Keep all saved URLs while making one activation.
-        for url in &candidate[marker + 1..] {
-            if !current.iter().any(|saved| saved == url) {
-                current.push(url.clone());
-            }
-        }
-    }
-
     fn unique_group_matches(
         targets: &[&Window],
         live: &[Window],
@@ -480,6 +463,33 @@ impl MacOs {
         }
     }
 
+    fn launch_browser_windows(
+        &self,
+        launches: &[(usize, Vec<String>)],
+        saved: &[Window],
+        used: &HashSet<String>,
+    ) -> Result<Vec<Option<Window>>> {
+        let mut claimed = used.clone();
+        let mut matches = Vec::with_capacity(launches.len());
+        for (index, argv) in launches {
+            let target = saved.get(*index).context("missing saved browser window")?;
+            let (bundle, args) = argv.split_first().context("missing saved browser bundle")?;
+            // Each saved window remains an independent `--new-window` request.
+            // Launch Services and Chromium route it to one profile process.
+            launch::browser_window(bundle, args)?;
+            let matched = self
+                .wait_for_group(&[target], &claimed)?
+                .into_iter()
+                .next()
+                .unwrap_or(None);
+            if let Some(window) = &matched {
+                claimed.insert(window.address.clone());
+            }
+            matches.push(matched);
+        }
+        Ok(matches)
+    }
+
     fn launch_group(
         &self,
         argv: &[String],
@@ -487,14 +497,11 @@ impl MacOs {
         used: &HashSet<String>,
     ) -> Result<Vec<Option<Window>>> {
         let (bundle, args) = argv.split_first().context("missing saved app bundle")?;
-        let browser_profile = targets
-            .iter()
-            .any(|target| target.extra.contains_key("browser_root"));
         let document_paths = targets
             .iter()
             .filter_map(|target| target.document_path.as_deref())
             .collect::<std::collections::BTreeSet<_>>();
-        if !browser_profile && !document_paths.is_empty() {
+        if !document_paths.is_empty() {
             // Opening named documents works whether the app is running or not.
             // Launch Services reuses an existing instance, avoiding duplicates,
             // while a fresh instance receives the documents rather than relying
@@ -508,7 +515,7 @@ impl MacOs {
             }
             return self.wait_for_group(targets, used);
         }
-        if !browser_profile && launch::is_running(bundle)? {
+        if launch::is_running(bundle)? {
             // Do not ask a running non-browser app to open a replacement window:
             // its absence is reported below rather than producing a duplicate.
             return self.wait_for_group(targets, used);
@@ -573,7 +580,7 @@ impl MacOs {
                 target.class, placement.display
             );
         }
-        self.place_window(live, Some(placement.at), placement.size)
+        self.place_window(target, live, Some(placement.at), placement.size)
     }
 
     pub fn build_thaw_plan(&self, saved: &[Window]) -> Result<DesktopPlan> {
@@ -607,7 +614,7 @@ impl MacOs {
             .map(|window| window.address.clone())
             .collect::<HashSet<_>>();
         let (mut open, mut launched, mut failures) = (0, 0, Vec::new());
-        let mut launches = BTreeMap::<String, (Vec<String>, Vec<usize>)>::new();
+        let mut launches = BTreeMap::<String, Vec<(usize, Vec<String>)>>::new();
 
         for (index, decision) in decisions.into_iter().enumerate() {
             let target = &saved[index];
@@ -621,27 +628,34 @@ impl MacOs {
                 }
                 Decision::Launch(argv) => {
                     let key = Self::launch_group_key(target, &argv);
-                    let entry = launches
-                        .entry(key)
-                        .or_insert_with(|| (Vec::new(), Vec::new()));
-                    if entry.0.is_empty() {
-                        entry.0 = argv;
-                    } else if target.extra.contains_key("browser_root") {
-                        Self::merge_browser_argv(&mut entry.0, &argv);
-                    } else if entry.0.len() < argv.len() {
-                        entry.0 = argv;
-                    }
-                    entry.1.push(index);
+                    launches.entry(key).or_default().push((index, argv));
                 }
             }
         }
 
-        for (_, (argv, indexes)) in launches {
+        for (_, entries) in launches {
+            let indexes = entries.iter().map(|(index, _)| *index).collect::<Vec<_>>();
             let targets = indexes
                 .iter()
                 .map(|index| &saved[*index])
                 .collect::<Vec<_>>();
-            match self.launch_group(&argv, &targets, &used) {
+            let browser_profile = entries.iter().all(|(index, argv)| {
+                saved[*index].extra.contains_key("browser_root")
+                    && argv.iter().any(|argument| argument == "--new-window")
+            });
+            let launch_result = if browser_profile {
+                planning::browser_window_launches(entries.clone())
+                    .map_err(anyhow::Error::msg)
+                    .and_then(|browser| self.launch_browser_windows(&browser, &saved, &used))
+            } else {
+                let argv = entries
+                    .iter()
+                    .max_by_key(|(_, argv)| argv.len())
+                    .map(|(_, argv)| argv)
+                    .expect("nonempty launch group");
+                self.launch_group(argv, &targets, &used)
+            };
+            match launch_result {
                 Ok(matches) => {
                     for (index, matched) in indexes.into_iter().zip(matches) {
                         let target = &saved[index];
@@ -675,15 +689,22 @@ impl MacOs {
         Ok((open, launched, failures))
     }
 
-    fn place_window(&self, w: &Window, pos: Option<[i32; 2]>, size: [i32; 2]) -> Result<()> {
+    fn place_window(
+        &self,
+        target: &Window,
+        live: &Window,
+        pos: Option<[i32; 2]>,
+        size: [i32; 2],
+    ) -> Result<()> {
         ensure!(
-            !w.title.trim().is_empty(),
+            !live.title.trim().is_empty(),
             "skipped window without a readable title"
         );
-        let pid = i32::try_from(w.pid)?;
+        let pid = i32::try_from(live.pid)?;
         ensure!(
             proc_path(pid).as_deref()
-                == w.cmd
+                == live
+                    .cmd
                     .as_ref()
                     .and_then(|args| args.first().map(String::as_str)),
             "app is no longer running"
@@ -693,19 +714,25 @@ impl MacOs {
         let list =
             ax_attr(app.0, "AXWindows").context("could not inspect Accessibility windows")?;
         // Geometry identifies a particular instance when an app owns multiple
-        // windows with the same title. The candidate came from CoreGraphics in
-        // this same observation, so this is stricter than title-only matching.
+        // windows with the same title. A captured document path is also part of
+        // the identity, so swapped CoreGraphics enumeration cannot move the
+        // wrong same-title document.
         let mut matched = array_values(&list).filter(|&ax| {
-            ax_text(ax, "AXTitle").as_deref() == Some(&w.title)
+            ax_text(ax, "AXTitle").as_deref() == Some(&live.title)
                 && ax_standard(ax)
-                && ax_matches_rect(ax, rect_for(w))
+                && ax_matches_rect(ax, rect_for(live))
+                && planning::placement_document_matches(
+                    target,
+                    live,
+                    ax_document_path(ax).as_deref(),
+                )
         });
         let element = matched
             .next()
-            .context("no Accessibility window with the saved title and geometry")?;
+            .context("no Accessibility window with the saved identity and geometry")?;
         ensure!(
             matched.next().is_none(),
-            "skipped ambiguous Accessibility window title and geometry"
+            "skipped ambiguous Accessibility window identity and geometry"
         );
         ensure!(
             !ax_bool(element, "AXMinimized") && !ax_bool(element, "AXFullScreen"),
@@ -884,8 +911,8 @@ impl Backend for MacOs {
             .find(|w| w.address == address)
             .context("window is not visible in the current Space")?;
         match placement {
-            Placement::Geometry { at, size } => self.place_window(&w, Some(at), size),
-            Placement::Resize(size) => self.place_window(&w, None, size),
+            Placement::Geometry { at, size } => self.place_window(&w, &w, Some(at), size),
+            Placement::Resize(size) => self.place_window(&w, &w, None, size),
             _ => bail!("macOS does not support tiling, docking, or Spaces placement"),
         }
     }

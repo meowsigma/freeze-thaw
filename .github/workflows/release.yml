@@ -4,7 +4,32 @@ on:
     tags: ['v*']
 permissions: {}
 jobs:
+  validate-version:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          persist-credentials: false
+      - name: Install pinned Rust
+        shell: bash
+        run: rustup toolchain install 1.99.1 --profile minimal
+      - name: Require the tag to equal Cargo metadata
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$ ]]
+          expected=${TAG#v}
+          actual=$(cargo +1.99.1 metadata --locked --no-deps --format-version 1 | python3 -c 'import json, sys; metadata = json.load(sys.stdin); print(next(package["version"] for package in metadata["packages"] if package["name"] == "freeze-thaw"))')
+          [[ "$actual" == "$expected" ]] || {
+            printf 'Release tag %s does not match Cargo package version %s\n' "$TAG" "$actual" >&2
+            exit 1
+          }
   build:
+    needs: validate-version
     permissions:
       contents: read
     uses: ./.github/workflows/artifacts.yml

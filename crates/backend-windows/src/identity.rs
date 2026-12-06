@@ -34,6 +34,20 @@ pub(super) fn com_server_switch(args: &[String]) -> Option<&str> {
     })
 }
 
+/// Turn a process command line into the snapshot argv, rejecting automation
+/// server processes before their otherwise ordinary top-level window is saved.
+pub(super) fn capture_argv(exe: &str, mut command_line: Vec<String>) -> Option<Vec<String>> {
+    // argv[0] is process-controlled. Keep only the verified image path.
+    if !command_line.is_empty() {
+        command_line.remove(0);
+    }
+    if com_server_switch(&command_line).is_some() {
+        return None;
+    }
+    command_line.insert(0, exe.to_owned());
+    Some(command_line)
+}
+
 pub(super) fn same(saved: &Window, live: &Window, exe: impl Fn(&str) -> String) -> bool {
     !saved.class.trim().is_empty()
         && !saved.title.trim().is_empty()
@@ -123,6 +137,19 @@ mod tests {
             assert!(com_server_switch(&args).is_some(), "{args:?}");
         }
         assert!(com_server_switch(&["document.txt".into()]).is_none());
+    }
+
+    #[test]
+    fn capture_argv_excludes_a_com_server_window_from_snapshots() {
+        let exe = r"C:\Windows\System32\notepad.exe";
+        assert_eq!(
+            capture_argv(exe, vec![exe.into(), "-Embedding".into()]),
+            None
+        );
+        assert_eq!(
+            capture_argv(exe, vec![exe.into(), r"C:\Documents\draft.txt".into()]),
+            Some(vec![exe.into(), r"C:\Documents\draft.txt".into()])
+        );
     }
 
     #[test]

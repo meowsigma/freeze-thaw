@@ -98,7 +98,14 @@ impl Hyprland {
             "no Hyprland IPC socket at {} ({session}); only Hyprland is supported on Linux",
             socket.display()
         );
-        Ok(Self { socket })
+        let connection = Self { socket };
+        // A leftover AF_UNIX inode survives a compositor crash. Connect and
+        // exchange a bounded version query before callers initialize state.
+        let reply = connection
+            .ipc_timeout("j/version", Duration::from_millis(250))
+            .context("preflighting Hyprland IPC reachability")?;
+        serde_json::from_str::<Value>(&reply).context("decoding Hyprland version preflight")?;
+        Ok(connection)
     }
     pub fn instance_signature(&self) -> &str {
         // Use the actual selected socket, including when no signature was exported.
