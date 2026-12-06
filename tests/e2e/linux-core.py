@@ -10,7 +10,8 @@ import tempfile
 import threading
 import unittest
 
-BIN = Path(__file__).resolve().parents[2] / 'target/debug/freeze-thaw'
+BIN = Path(os.environ.get(
+    'FREEZE_THAW_BIN', Path(__file__).resolve().parents[2] / 'target/debug/freeze-thaw'))
 
 
 class LinuxCore(unittest.TestCase):
@@ -189,11 +190,15 @@ exit 92
         conn.execute('PRAGMA journal_mode=WAL')
         conn.executescript("CREATE TABLE sessions(id PRIMARY KEY); INSERT INTO sessions VALUES ('test_sid');")
         self.use_sqlite(db, '?mode=ro')
-        before = {p.name: p.stat().st_ino for p in db.parent.iterdir()}
+        before = {p.name: p.read_bytes() for p in db.parent.iterdir()}
         self.assertEqual(set(before), {'state.db', 'state.db-shm', 'state.db-wal'})
         row = self.preview()['windows'][0]['session']
         self.assertTrue(row['found'], row)
-        self.assertEqual(before, {p.name: p.stat().st_ino for p in db.parent.iterdir()})
+        after = {p.name: p.read_bytes() for p in db.parent.iterdir()}
+        self.assertEqual(set(before), set(after))
+        for name in ('state.db', 'state.db-wal'):
+            self.assertEqual(before[name], after[name])
+        # SQLite can update an existing -shm index while serving a read-only WAL query.
         self.assertEqual(list(Path(self.env['TMPDIR']).iterdir()), [])
 
     @unittest.skipUnless(shutil.which('sqlite3'), 'requires sqlite3')
@@ -218,6 +223,21 @@ exit 92
         row = self.preview()['windows'][0]['session']
         self.assertIsNone(row['found'])
         self.assertIn('sqlite3', row['warning'])
+
+    def test_missing_hyprland_preflight_does_not_initialize_state(self):
+        state = self.root / 'uninitialized-state'
+        env = dict(self.env,
+                   XDG_RUNTIME_DIR=str(self.root / 'no-hypr-runtime'),
+                   HYPRLAND_INSTANCE_SIGNATURE='missing',
+                   XDG_CURRENT_DESKTOP='GNOME', WAYLAND_DISPLAY='wayland-0', DISPLAY=':0')
+        p = subprocess.run([BIN, '--state-dir', state, 'freeze'], env=env,
+                           capture_output=True, text=True, timeout=10)
+        self.assertNotEqual(p.returncode, 0, p.stdout)
+        self.assertIn('only Hyprland is supported on Linux', p.stderr)
+        self.assertIn('XDG_CURRENT_DESKTOP=GNOME', p.stderr)
+        self.assertIn('WAYLAND_DISPLAY=wayland-0', p.stderr)
+        self.assertIn('DISPLAY=:0', p.stderr)
+        self.assertFalse(state.exists(), p.stderr)
 
     def test_malformed_monitor_telemetry_fails_preview(self):
         self.freeze()

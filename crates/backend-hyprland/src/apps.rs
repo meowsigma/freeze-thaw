@@ -331,9 +331,9 @@ fn resume_fields(cmd: &str) -> Option<(String, String, Option<String>)> {
         flag("--profile").or_else(|| flag("-p")).map(str::to_owned),
     ))
 }
-// SQLite's read-only WAL path may normally create its shared-memory file.
-// Fence creation and removal in the child, even if a writer exits after our
-// sidecar check. Existing SHM can still be mapped for normal WAL locking.
+// A read-only query against a live SQLite WAL uses its existing `-shm`
+// shared-memory index, which SQLite may update during the read. Fence sidecar
+// creation and removal in the child, even if a writer exits after our sidecar check.
 fn forbid_sqlite_file_creation() -> std::io::Result<()> {
     use std::{io::Error, mem::size_of};
     const MAKE_REG: u64 = 1 << 8;

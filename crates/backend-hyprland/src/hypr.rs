@@ -9,6 +9,7 @@ use serde_json::Value;
 use std::{
     env, fs,
     io::{Read, Write},
+    os::unix::fs::FileTypeExt,
     os::unix::net::UnixStream,
     path::{Path, PathBuf},
     thread,
@@ -18,6 +19,21 @@ use std::{
 pub struct Hyprland {
     socket: PathBuf,
 }
+
+fn session_environment() -> String {
+    ["XDG_CURRENT_DESKTOP", "WAYLAND_DISPLAY", "DISPLAY"]
+        .into_iter()
+        .map(|name| {
+            let value = env::var(name)
+                .ok()
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| "<unset>".into());
+            format!("{name}={value}")
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 #[derive(Deserialize)]
 struct Client {
     address: String,
@@ -33,6 +49,7 @@ struct Client {
 }
 impl Hyprland {
     pub fn connect() -> Result<Self> {
+        let session = session_environment();
         let runtime = env::var_os("XDG_RUNTIME_DIR")
             .map(PathBuf::from)
             .or_else(|| {
@@ -46,21 +63,41 @@ impl Hyprland {
                             .map(|id| PathBuf::from(format!("/run/user/{id}")))
                     })
             })
-            .context("cannot locate XDG runtime directory")?
+            .with_context(|| {
+                format!(
+                    "cannot locate XDG runtime directory ({session}); only Hyprland is supported on Linux"
+                )
+            })?
             .join("hypr");
         let socket = if let Some(sig) =
             env::var_os("HYPRLAND_INSTANCE_SIGNATURE").filter(|s| !s.is_empty())
         {
             runtime.join(sig).join(".socket.sock")
         } else {
-            fs::read_dir(&runtime)?
+            fs::read_dir(&runtime)
+                .with_context(|| {
+                    format!(
+                        "looking for Hyprland IPC sockets in {} ({session}); only Hyprland is supported on Linux",
+                        runtime.display()
+                    )
+                })?
                 .filter_map(Result::ok)
                 .map(|e| e.path().join(".socket.sock"))
                 .filter_map(|p| Some((fs::metadata(&p).ok()?.modified().ok()?, p)))
                 .max()
-                .context("no Hyprland IPC sockets")?
+                .with_context(|| {
+                    format!(
+                        "no Hyprland IPC sockets in {} ({session}); only Hyprland is supported on Linux",
+                        runtime.display()
+                    )
+                })?
                 .1
         };
+        ensure!(
+            fs::metadata(&socket).is_ok_and(|metadata| metadata.file_type().is_socket()),
+            "no Hyprland IPC socket at {} ({session}); only Hyprland is supported on Linux",
+            socket.display()
+        );
         Ok(Self { socket })
     }
     pub fn instance_signature(&self) -> &str {

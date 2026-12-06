@@ -4,7 +4,11 @@ members = ["crates/core", "crates/backend-hyprland", "crates/cli", "crates/backe
 [workspace.package]
 version = "0.1.2"
 edition = "2024"
+rust-version = "1.88"
 license = "MIT"
+repository = "https://github.com/meowsigma/freeze-thaw"
+homepage = "https://github.com/meowsigma/freeze-thaw"
+readme = "README.md"
 [workspace.dependencies]
 anyhow = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }

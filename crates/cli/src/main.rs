@@ -41,7 +41,7 @@ enum Verb {
         file: Option<PathBuf>,
         /// Snapshot to read, as an alternative to --file.
         path: Option<PathBuf>,
-        /// Preview without modifying files, moving windows, or launching apps.
+        /// Preview without changing layout, snapshots, or app state. A live SQLite WAL read may update its -shm index.
         #[arg(long)]
         dry_run: bool,
         /// Print the preview as JSON (requires --dry-run).
@@ -104,7 +104,9 @@ fn main() -> Result<()> {
     }
     let result = platform::run(verb, &store, cli.quiet);
     #[cfg(target_os = "linux")]
-    if let Err(err) = &result {
+    if store.root.is_dir()
+        && let Err(err) = &result
+    {
         platform::log_error(&store, err);
     }
     result
@@ -553,15 +555,15 @@ mod platform {
         }
     }
     pub fn run(verb: Verb, s: &Store, quiet: bool) -> Result<()> {
+        let h = Hyprland::connect()?;
         if !matches!(verb, Verb::Thaw { .. }) {
             s.initialize()?;
         }
         if matches!(verb, Verb::Login) {
             println!("{}", offer(s)?);
-            status(&Hyprland::connect()?, s)?;
+            status(&h, s)?;
             return Ok(());
         }
-        let h = Hyprland::connect()?;
         let now = Local::now();
         let (message, tell) = match verb {
             Verb::Freeze { name, ws } => {
