@@ -12,6 +12,9 @@ with socket.socket(socket.AF_UNIX) as server:
         conn, _ = server.accept()
         with conn:
             request = conn.recv(8192)
+            if request == b'j/version':
+                conn.sendall(b'{"tag": "fixture"}')
+                continue
             if request not in {b'j/clients', b'j/monitors', b'j/workspaces'}:
                 raise SystemExit(f'unexpected Hyprland request: {request!r}')
             conn.sendall(b'[]')
