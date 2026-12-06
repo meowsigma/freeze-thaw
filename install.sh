@@ -30,9 +30,8 @@ main() {
                 systemctl --user disable --now freeze-thaw-autosave.timer || fail 'Could not stop the managed timer; retry uninstall'
                 systemctl --user disable freeze-thaw-login.service || fail 'Could not disable the managed login service; retry uninstall'
             else
-                printf '%s\n' 'User service manager unavailable; removing managed unit files. Reload your user manager at next login.' >&2
-                systemctl --user --no-reload disable freeze-thaw-autosave.timer freeze-thaw-login.service ||
-                    fail 'Could not disable managed services offline; retry uninstall in a graphical session'
+                printf '%s\n' 'User service manager unavailable; removing managed unit files and enable links. Reload your user manager at next login.' >&2
+                remove_offline_unit_links
             fi
             rm -f "$units/.freeze-thaw-installed" "$units/freeze-thaw-autosave.service" "$units/freeze-thaw-autosave.timer" "$units/freeze-thaw-login.service"
             if systemctl --user show-environment >/dev/null 2>&1; then systemctl --user daemon-reload; fi
@@ -117,6 +116,21 @@ main() {
         systemctl --user enable --now freeze-thaw-autosave.timer
     fi
     printf 'Installed %s; add %s to PATH if needed.\n' "$exe" "$bin"
+}
+remove_managed_unit_link() {
+    link=$1
+    unit=$2
+    [ -L "$link" ] || return 0
+    target=$(readlink "$link") || return 0
+    case $target in
+        "$units/$unit"|../"$unit") rm -f "$link" ;;
+    esac
+}
+remove_offline_unit_links() {
+    # systemctl --user --no-reload still needs a user bus on some systems.
+    # Remove only enable links that point at this installer's marked units.
+    remove_managed_unit_link "$units/timers.target.wants/freeze-thaw-autosave.timer" freeze-thaw-autosave.timer
+    remove_managed_unit_link "$units/graphical-session.target.wants/freeze-thaw-login.service" freeze-thaw-login.service
 }
 release_metadata() (
     # Keep credentials out of argv, curl tracing, and shell xtrace. Do not
