@@ -1,4 +1,8 @@
-use super::{browser_root, bundle_path, identity, launch};
+use super::{
+    browser_root, bundle_path,
+    geometry::{self, Display, Frame, RemapReason},
+    launch, planning,
+};
 use anyhow::{Context, Result, bail, ensure};
 use core_foundation_sys::{
     array::{CFArrayGetCount, CFArrayGetTypeID, CFArrayGetValueAtIndex, CFArrayRef},
@@ -20,7 +24,7 @@ use freeze_thaw_core::{
 };
 use serde_json::json;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     env,
     ffi::CStr,
     path::{Path, PathBuf},
@@ -301,6 +305,48 @@ fn monitor_name(id: u32) -> String {
     format!("CGDisplay-{id}")
 }
 
+const DISPLAY_FRAME: &str = "macos_display_frame";
+const ACCESSIBILITY_GUIDANCE: &str = "Enable the terminal or app running freeze-thaw in System Settings > Privacy & Security > Accessibility, then retry.";
+
+fn frame_for(rect: Rect) -> Frame {
+    Frame {
+        x: rect.origin.x.round() as i32,
+        y: rect.origin.y.round() as i32,
+        width: rect.size.width.round() as i32,
+        height: rect.size.height.round() as i32,
+    }
+}
+
+fn saved_display_frame(window: &Window) -> Option<Frame> {
+    let frame = window.extra.get(DISPLAY_FRAME)?.as_object()?;
+    let value = |key| i32::try_from(frame.get(key)?.as_i64()?).ok();
+    Some(Frame {
+        x: value("x")?,
+        y: value("y")?,
+        width: value("width")?,
+        height: value("height")?,
+    })
+    .filter(|frame| frame.valid())
+}
+
+fn display_frame_value(frame: Frame) -> serde_json::Value {
+    json!({
+        "x": frame.x,
+        "y": frame.y,
+        "width": frame.width,
+        "height": frame.height,
+    })
+}
+
+fn remap_reason(reason: RemapReason) -> &'static str {
+    match reason {
+        RemapReason::DisplayChanged => "saved display moved or resized",
+        RemapReason::DisplayMissing => "saved display is unavailable",
+        RemapReason::SavedDisplayFrameMissing => "saved display geometry is unavailable",
+        RemapReason::ClampedIntoView => "title bar was clamped into view",
+    }
+}
+
 impl MacOs {
     fn launch_argv(w: &Window) -> Result<Vec<String>> {
         let (exe, args) = w
@@ -314,104 +360,275 @@ impl MacOs {
             "app bundle not found"
         );
         // The first item is the app bundle handed to Launch Services; the rest
-        // are passed through as application arguments, not to /usr/bin/open.
+        // are captured application arguments, not arguments for /usr/bin/open.
         let mut argv = vec![bundle.into()];
         let browser = freeze_thaw_desktop::browser_args(w);
         argv.extend_from_slice(browser.as_deref().unwrap_or(args));
         Ok(argv)
     }
-    fn launch_planned(&self, w: &Window, argv: &[String]) -> Result<Option<Window>> {
-        let prior_windows = self.windows()?;
-        let prior = prior_windows
+
+    fn launch_group_key(w: &Window, argv: &[String]) -> String {
+        let bundle = argv.first().map(String::as_str).unwrap_or_default();
+        let Some(root) = w.extra.get("browser_root").and_then(|value| value.as_str()) else {
+            return bundle.to_owned();
+        };
+        let profile = w
+            .extra
+            .get("browser_profile")
+            .and_then(|value| value.as_str())
+            .unwrap_or_default();
+        format!("{bundle}\u{1f}{root}\u{1f}{profile}")
+    }
+
+    fn merge_browser_argv(current: &mut Vec<String>, candidate: &[String]) {
+        let Some(marker) = candidate.iter().position(|arg| arg == "--new-window") else {
+            return;
+        };
+        if !current.iter().any(|arg| arg == "--new-window") {
+            *current = candidate.to_vec();
+            return;
+        }
+        // Every item after --new-window came from the captured, allow-listed
+        // browser URL list. Keep all saved URLs while making one activation.
+        for url in &candidate[marker + 1..] {
+            if !current.iter().any(|saved| saved == url) {
+                current.push(url.clone());
+            }
+        }
+    }
+
+    fn unique_group_matches(
+        targets: &[&Window],
+        live: &[Window],
+        used: &HashSet<String>,
+    ) -> Vec<Option<Window>> {
+        // Assign each freshly-visible CoreGraphics window once. This preserves
+        // multiplicity for two restored windows that legitimately share a
+        // title, while an already known window is never reused.
+        let mut claimed = used.clone();
+        targets
             .iter()
-            .map(|w| w.address.clone())
-            .collect::<HashSet<_>>();
-        let (bundle, args) = argv.split_first().context("missing saved app bundle")?;
-        let pid = launch::application(bundle, args)?;
-        ensure!(
-            prior_windows.iter().all(|w| w.pid != pid),
-            "launch reused an existing process"
-        );
+            .map(|target| {
+                let candidate = live
+                    .iter()
+                    .find(|candidate| {
+                        !claimed.contains(&candidate.address) && planning::same(target, candidate)
+                    })
+                    .cloned();
+                if let Some(candidate) = &candidate {
+                    claimed.insert(candidate.address.clone());
+                }
+                candidate
+            })
+            .collect()
+    }
+
+    fn wait_for_group(
+        &self,
+        targets: &[&Window],
+        used: &HashSet<String>,
+    ) -> Result<Vec<Option<Window>>> {
         let deadline = Instant::now() + Duration::from_secs(5);
-        let mut stable = None;
-        while Instant::now() < deadline {
-            let candidate =
-                identity::launch_candidate(w, self.windows()?, pid, &prior, str::to_owned)
-                    .map_err(anyhow::Error::msg)?;
-            if let Some(candidate) = candidate.filter(|w| {
-                ax_title_for_rect(pid as i32, rect_for(w)).as_deref() == Some(w.title.as_str())
-            }) {
-                let (address, since) =
-                    stable.get_or_insert_with(|| (candidate.address.clone(), Instant::now()));
-                if *address != candidate.address {
-                    stable = Some((candidate.address.clone(), Instant::now()));
-                } else if since.elapsed() >= Duration::from_millis(300) {
-                    return Ok(Some(candidate));
+        let mut latest = vec![None; targets.len()];
+        let mut stable: Option<(Vec<Option<String>>, Instant)> = None;
+        loop {
+            let matches = Self::unique_group_matches(targets, &self.windows()?, used);
+            if matches.iter().all(Option::is_some) {
+                let addresses = matches
+                    .iter()
+                    .map(|candidate| candidate.as_ref().map(|window| window.address.clone()))
+                    .collect::<Vec<_>>();
+                match &stable {
+                    Some((previous, since)) if *previous == addresses => {
+                        if since.elapsed() >= Duration::from_millis(300) {
+                            return Ok(matches);
+                        }
+                    }
+                    _ => stable = Some((addresses, Instant::now())),
                 }
             } else {
                 stable = None;
             }
+            latest = matches;
+            if Instant::now() >= deadline {
+                return Ok(latest);
+            }
             thread::sleep(Duration::from_millis(100));
         }
-        Ok(None)
+    }
+
+    fn launch_group(
+        &self,
+        argv: &[String],
+        targets: &[&Window],
+        used: &HashSet<String>,
+    ) -> Result<Vec<Option<Window>>> {
+        let (bundle, args) = argv.split_first().context("missing saved app bundle")?;
+        let browser_profile = targets
+            .iter()
+            .any(|target| target.extra.contains_key("browser_root"));
+        if !browser_profile && launch::is_running(bundle)? {
+            // Do not ask a running non-browser app to open a replacement window:
+            // its absence is reported below rather than producing a duplicate.
+            return self.wait_for_group(targets, used);
+        }
+        // Default Launch Services semantics reuse an existing app. That lets the
+        // app restore its own saved windows instead of manufacturing a second
+        // process for every missing window.
+        let _pid = launch::application(bundle, args)?;
+        self.wait_for_group(targets, used)
+    }
+
+    fn require_accessibility(&self, prompt: bool) -> Result<()> {
+        let trusted = if prompt {
+            let key = unsafe { kAXTrustedCheckOptionPrompt }.cast();
+            let val = unsafe { kCFBooleanTrue }.cast();
+            // Both key and value are static; the dictionary need not retain them.
+            let opts = Owned::new(
+                unsafe { CFDictionaryCreate(null(), &key, &val, 1, null(), null()) }.cast(),
+            );
+            unsafe { AXIsProcessTrustedWithOptions(opts.as_ref().map_or(null(), |v| v.0.cast())) }
+        } else {
+            unsafe { AXIsProcessTrusted() }
+        };
+        ensure!(trusted, ACCESSIBILITY_GUIDANCE);
+        Ok(())
+    }
+
+    pub fn prepare_capture(&self, prompt: bool) -> Result<()> {
+        self.require_accessibility(prompt)
     }
 
     pub fn prepare_restore(&self) -> Result<()> {
-        let key = unsafe { kAXTrustedCheckOptionPrompt }.cast();
-        let val = unsafe { kCFBooleanTrue }.cast();
-        // Both key and value are static; the dictionary need not retain them.
-        let opts =
-            Owned::new(unsafe { CFDictionaryCreate(null(), &key, &val, 1, null(), null()) }.cast());
-        let trusted =
-            unsafe { AXIsProcessTrustedWithOptions(opts.as_ref().map_or(null(), |v| v.0.cast())) };
-        ensure!(
-            trusted,
-            "Enable the terminal or app running freeze-thaw in System Settings > Privacy & Security > Accessibility, then retry."
-        );
-        Ok(())
+        self.require_accessibility(true)
+    }
+
+    fn remapped_placement<'a>(
+        &self,
+        target: &Window,
+        displays: &[Display<'a>],
+    ) -> Result<geometry::Remapped<'a>> {
+        geometry::remap(
+            &target.monitor_name,
+            saved_display_frame(target),
+            target.at,
+            target.size,
+            displays,
+        )
+        .context("could not map placement to a visible macOS display")
+    }
+
+    fn place_target(&self, target: &Window, live: &Window, displays: &[Display<'_>]) -> Result<()> {
+        let placement = self.remapped_placement(target, displays)?;
+        if !placement.reasons.is_empty() {
+            let reasons = placement
+                .reasons
+                .iter()
+                .map(|reason| remap_reason(*reason))
+                .collect::<Vec<_>>()
+                .join(", ");
+            eprintln!(
+                "{}: adjusted placement on {} ({reasons})",
+                target.class, placement.display
+            );
+        }
+        self.place_window(live, Some(placement.at), placement.size)
     }
 
     pub fn build_thaw_plan(&self, saved: &[Window]) -> Result<DesktopPlan> {
         let live = self.windows()?;
-        Ok(identity::plan(saved, live, str::to_owned, |w| {
+        Ok(planning::plan(saved, live, |w| {
             Self::launch_argv(w).map_err(|e| e.to_string())
         }))
     }
+
     pub fn execute_thaw(&self, plan: DesktopPlan) -> Result<(usize, usize, Vec<String>)> {
         let DesktopPlan {
             saved,
             baseline: live,
             decisions,
         } = plan;
+        let main = unsafe { CGMainDisplayID() };
+        let display_frames = displays()?
+            .into_iter()
+            .map(|(id, rect)| (monitor_name(id), frame_for(rect), id == main))
+            .collect::<Vec<_>>();
+        let visible_displays = display_frames
+            .iter()
+            .map(|(name, frame, primary)| Display {
+                name,
+                frame: *frame,
+                primary: *primary,
+            })
+            .collect::<Vec<_>>();
         let mut used = live
             .iter()
-            .map(|w| w.address.clone())
+            .map(|window| window.address.clone())
             .collect::<HashSet<_>>();
         let (mut open, mut launched, mut failures) = (0, 0, Vec::new());
-        for (target, decision) in saved.iter().zip(decisions) {
-            let result = (|| -> Result<()> {
-                let matched = match decision {
-                    Decision::Skip(reason) => bail!("{reason}"),
-                    Decision::Retain(i) => {
-                        open += 1;
-                        live[i].clone()
+        let mut launches = BTreeMap::<String, (Vec<String>, Vec<usize>)>::new();
+
+        for (index, decision) in decisions.into_iter().enumerate() {
+            let target = &saved[index];
+            match decision {
+                Decision::Skip(reason) => failures.push(format!("{}: {reason}", target.class)),
+                Decision::Retain(index) => {
+                    match self.place_target(target, &live[index], &visible_displays) {
+                        Ok(()) => open += 1,
+                        Err(error) => failures.push(format!("{}: {error:#}", target.class)),
                     }
-                    Decision::Launch(argv) => {
-                        let launched_window = self.launch_planned(target, &argv)?.context(
-                            "could not identify a newly launched window in the current Space",
-                        )?;
-                        ensure!(
-                            used.insert(launched_window.address.clone()),
-                            "window already known before launch"
-                        );
-                        launched += 1;
-                        launched_window
+                }
+                Decision::Launch(argv) => {
+                    let key = Self::launch_group_key(target, &argv);
+                    let entry = launches
+                        .entry(key)
+                        .or_insert_with(|| (Vec::new(), Vec::new()));
+                    if entry.0.is_empty() {
+                        entry.0 = argv;
+                    } else if target.extra.contains_key("browser_root") {
+                        Self::merge_browser_argv(&mut entry.0, &argv);
+                    } else if entry.0.len() < argv.len() {
+                        entry.0 = argv;
                     }
-                };
-                self.place_window(&matched, Some(target.at), target.size)
-            })();
-            if let Err(error) = result {
-                failures.push(format!("{}: {error:#}", target.class));
+                    entry.1.push(index);
+                }
+            }
+        }
+
+        for (_, (argv, indexes)) in launches {
+            let targets = indexes
+                .iter()
+                .map(|index| &saved[*index])
+                .collect::<Vec<_>>();
+            match self.launch_group(&argv, &targets, &used) {
+                Ok(matches) => {
+                    for (index, matched) in indexes.into_iter().zip(matches) {
+                        let target = &saved[index];
+                        let Some(matched) = matched else {
+                            failures.push(format!(
+                                "{}: not restored: app did not reopen this window",
+                                target.class
+                            ));
+                            continue;
+                        };
+                        if !used.insert(matched.address.clone()) {
+                            failures.push(format!(
+                                "{}: window already known before restore",
+                                target.class
+                            ));
+                            continue;
+                        }
+                        match self.place_target(target, &matched, &visible_displays) {
+                            Ok(()) => launched += 1,
+                            Err(error) => failures.push(format!("{}: {error:#}", target.class)),
+                        }
+                    }
+                }
+                Err(error) => {
+                    for index in indexes {
+                        failures.push(format!("{}: {error:#}", saved[index].class));
+                    }
+                }
             }
         }
         Ok((open, launched, failures))
@@ -434,18 +651,20 @@ impl MacOs {
             .context("could not open Accessibility application")?;
         let list =
             ax_attr(app.0, "AXWindows").context("could not inspect Accessibility windows")?;
-        let mut matched =
-            array_values(&list).filter(|&ax| ax_text(ax, "AXTitle").as_deref() == Some(&w.title));
+        // Geometry identifies a particular instance when an app owns multiple
+        // windows with the same title. The candidate came from CoreGraphics in
+        // this same observation, so this is stricter than title-only matching.
+        let mut matched = array_values(&list).filter(|&ax| {
+            ax_text(ax, "AXTitle").as_deref() == Some(&w.title)
+                && ax_standard(ax)
+                && ax_matches_rect(ax, rect_for(w))
+        });
         let element = matched
             .next()
-            .context("no Accessibility window with the saved title")?;
+            .context("no Accessibility window with the saved title and geometry")?;
         ensure!(
             matched.next().is_none(),
-            "skipped ambiguous Accessibility window title"
-        );
-        ensure!(
-            ax_standard(element) && ax_matches_rect(element, rect_for(w)),
-            "skipped nonstandard window or geometry changed before placement"
+            "skipped ambiguous Accessibility window title and geometry"
         );
         ensure!(
             !ax_bool(element, "AXMinimized") && !ax_bool(element, "AXFullScreen"),
@@ -521,7 +740,14 @@ impl Backend for MacOs {
                     .max_by(|(_, (_, a)), (_, (_, b))| {
                         overlap(rect, *a).total_cmp(&overlap(rect, *b))
                     });
+                let window_frame = frame_for(rect);
                 let mut extra = std::collections::BTreeMap::new();
+                if let Some((_, (_, display))) = monitor {
+                    extra.insert(
+                        DISPLAY_FRAME.into(),
+                        display_frame_value(frame_for(*display)),
+                    );
+                }
                 if let Some(root) = browser_root(bundle).and_then(|v| {
                     env::var_os("HOME").map(|home| {
                         PathBuf::from(home)
@@ -538,11 +764,8 @@ impl Backend for MacOs {
                     pid: pid as u32,
                     address: (id as u32).to_string(),
                     workspace: 1,
-                    at: [rect.origin.x.round() as i32, rect.origin.y.round() as i32],
-                    size: [
-                        rect.size.width.round() as i32,
-                        rect.size.height.round() as i32,
-                    ],
+                    at: [window_frame.x, window_frame.y],
+                    size: [window_frame.width, window_frame.height],
                     monitor: monitor.map_or(-1, |(i, _)| i as i32),
                     monitor_name: monitor
                         .map_or_else(String::new, |(_, (id, _))| monitor_name(*id)),
@@ -582,13 +805,33 @@ impl Backend for MacOs {
 
     fn capture(&self, _: &Path, scope: &[i32]) -> Result<Vec<Window>> {
         ensure!(scope.is_empty(), "macOS Spaces are not supported (--ws)");
+        // The CLI prompts before an interactive freeze; this non-prompt check
+        // also protects direct Backend callers and autosave.
+        self.prepare_capture(false)?;
         let mut windows = self.windows()?;
+        let skipped = windows
+            .iter()
+            .filter(|window| window.title.trim().is_empty())
+            .count();
+        windows.retain(|window| !window.title.trim().is_empty());
+        if skipped != 0 {
+            eprintln!("macOS capture: skipped {skipped} window(s) without a readable title");
+        }
+        ensure!(
+            !windows.is_empty() || skipped == 0,
+            "no macOS windows with readable titles"
+        );
         freeze_thaw_desktop::capture_browser_tabs(&mut windows);
         Ok(windows)
     }
 
     fn launch(&self, w: &Window) -> Result<Option<Window>> {
-        self.launch_planned(w, &Self::launch_argv(w)?)
+        let argv = Self::launch_argv(w)?;
+        Ok(self
+            .launch_group(&argv, &[w], &HashSet::new())?
+            .into_iter()
+            .next()
+            .flatten())
     }
 
     fn place(&self, address: &str, placement: Placement<'_>) -> Result<()> {

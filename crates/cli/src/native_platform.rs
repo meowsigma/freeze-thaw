@@ -88,6 +88,14 @@ pub fn run(verb: Verb, store: &Store, quiet: bool) -> Result<()> {
     } else {
         None
     };
+    #[cfg(target_os = "macos")]
+    match &verb {
+        // A manual freeze may show the system consent prompt. Autosave must
+        // remain noninteractive and simply fail without changing state.
+        Verb::Freeze { .. } => backend.prepare_capture(true)?,
+        Verb::Autosave => backend.prepare_capture(false)?,
+        _ => {}
+    }
     store.initialize()?;
     let now = Local::now();
     let epoch = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs_f64();

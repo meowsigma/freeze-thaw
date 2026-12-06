@@ -1,5 +1,9 @@
+#[cfg(any(target_os = "macos", test))]
+mod geometry;
 #[cfg(target_os = "macos")]
 mod native;
+#[cfg(any(target_os = "macos", test))]
+mod planning;
 #[cfg(target_os = "macos")]
 pub use native::MacOs;
 
@@ -41,9 +45,5 @@ mod tests {
         assert_eq!(bundle_path("/usr/bin/zsh"), None);
     }
 }
-// Share the conservative native matching policy without using the tiler matcher.
-#[cfg(target_os = "macos")]
-#[path = "../../backend-windows/src/identity.rs"]
-mod identity;
 #[cfg(target_os = "macos")]
 mod launch;
