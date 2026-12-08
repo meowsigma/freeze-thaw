@@ -2,7 +2,7 @@
 
 All notable changes to Freeze & Thaw are documented here.
 
-## Unreleased
+## 0.1.4 - 2026-12-08
 
 - Hyprland: a workspace change during browser staging (common right after login) no longer aborts the whole thaw. The staging workspace is refocused, and if focus keeps moving, windows are still placed by address. Browser or app-group trouble is reported per window, and everything else is still restored.
 - Hyprland: if a thaw fails partway, windows it already identified are moved to their saved workspaces and other launched windows are parked on the stray workspace instead of being left on the staging workspace.
