@@ -72,8 +72,30 @@ fn freeze_after_failed_thaw_keeps_replaced_layout_recoverable() {
     // 9 h later the pre-restart autosave shares a day bucket with newer ones.
     s.prune_autos(at(10, 0), None).unwrap();
     assert!(before.is_file(), "replaced layout was thinned away");
-    assert_eq!(s.undo().unwrap(), "removed the 01:52 freeze");
+    assert_eq!(s.undo_at(at(10, 0)).unwrap(), "removed the 01:52 freeze");
     assert_eq!(s.source().unwrap(), before);
+}
+/// A day later, undoing an old freeze goes back to "newest", not a stale autosave.
+#[test]
+fn stale_or_missing_replaced_layout_falls_back_to_newest() {
+    let temp = Temp::new();
+    let s = &temp.0;
+    let day = |d| {
+        Local
+            .with_ymd_and_hms(2026, 12, d, 9, 0, 0)
+            .single()
+            .unwrap()
+    };
+    let old = s.snapshot("autosaves", &counted(9), day(1), None).unwrap();
+    s.freeze(&counted(3), day(1)).unwrap();
+    let newer = s.snapshot("autosaves", &counted(8), day(3), None).unwrap();
+    s.undo_at(day(3)).unwrap();
+    assert_eq!(s.source().unwrap(), newer);
+    // Recent freeze whose replaced autosave was deleted: fall back to `prev`.
+    s.freeze(&counted(3), day(3)).unwrap();
+    std::fs::remove_file(&newer).unwrap();
+    s.undo_at(day(3)).unwrap();
+    assert_eq!(s.source().unwrap(), old);
 }
 #[test]
 fn shutdown_drop_does_not_overwrite_recent_autosave() {

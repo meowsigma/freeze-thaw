@@ -209,6 +209,10 @@ mod platform {
     }
     /// Explain how to get back a layout that still had missing windows.
     pub(crate) fn replaced_note(before: &Value) -> Option<String> {
+        // Only after a thaw that didn't finish, not whenever windows were closed.
+        if before["pending"] != true {
+            return None;
+        }
         let missing = before["missing"].as_u64().filter(|n| *n > 0)?;
         let when = before["source"]["when"]
             .as_str()
@@ -398,16 +402,19 @@ mod platform {
             Err(err) => {
                 // Record failed attempts too, so they can be diagnosed later.
                 // pending-thaw stays set: the windows are still missing.
-                let mut log = err
-                    .downcast_ref::<Failed>()
-                    .map(|f| f.diagnostics.clone())
-                    .unwrap_or_default();
-                log.push(format!("thaw failed: {err:#}"));
+                let log = match err.downcast_ref::<Failed>() {
+                    Some(f) => f.diagnostics.clone(),
+                    None => vec![format!("thaw failed: {err:#}")],
+                };
                 let _ = s.put(
                     "last-thaw.json",
                     &json!({"at":epoch(),"failed":true,"error":format!("{err:#}"),"items":[],"layout":{},"strays":[]}),
                 );
                 let _ = s.set("restore.log", &log.join("\n"));
+                let _ = status(h, s);
+                notify(&format!(
+                    "Thaw stopped: {err:#}. Details are in restore.log"
+                ));
                 return Err(err);
             }
         };
@@ -803,11 +810,16 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn freeze_note_points_back_to_layout_with_missing_windows() {
-        let before = serde_json::json!({"missing":6,"source":{"when":"2026-12-08 00:01:48"}});
+        let before =
+            serde_json::json!({"pending":true,"missing":6,"source":{"when":"2026-12-08 00:01:48"}});
         let note = platform::replaced_note(&before).unwrap();
         assert!(note.contains("00:01 layout (6 windows not open)"), "{note}");
         assert!(note.contains("undo"));
         assert!(platform::replaced_note(&serde_json::json!({"missing":0})).is_none());
+        // Windows closed on purpose, no unfinished thaw: no note.
+        assert!(
+            platform::replaced_note(&serde_json::json!({"pending":false,"missing":6})).is_none()
+        );
         assert!(platform::replaced_note(&serde_json::json!({"source":null})).is_none());
     }
 }

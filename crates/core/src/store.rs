@@ -18,6 +18,8 @@ static SEQ: AtomicU64 = AtomicU64::new(0);
 pub struct Store {
     pub root: PathBuf,
 }
+/// How long undo returns to, and thinning protects, the layout a freeze replaced.
+const REPLACED_FOR_SECS: i64 = 24 * 3600;
 impl Store {
     pub fn new(root: PathBuf) -> Self {
         Self { root }
@@ -201,7 +203,7 @@ impl Store {
         // It is protected from autosave thinning while undo can return to it.
         let replaced = self.source();
         let p = self.snapshot("freezes", d, now, None)?;
-        self.put("undo.json",&json!({"action":"freeze","file":p,"prev":self.text("current"),"replaced":replaced,"when":now.format("%H:%M").to_string()}))?;
+        self.put("undo.json",&json!({"action":"freeze","file":p,"prev":self.text("current"),"replaced":replaced,"at":now.timestamp(),"when":now.format("%H:%M").to_string()}))?;
         self.set("current", "")?;
         let unnamed: Vec<_> = self
             .list("freezes")
@@ -271,7 +273,7 @@ impl Store {
         // Never thin away the layout the last freeze replaced while undo can restore it.
         if let Some(replaced) = self
             .get::<Value>("undo.json")
-            .and_then(|u| u["replaced"].as_str().map(PathBuf::from))
+            .and_then(|u| Self::replaced_layout(&u, now))
             && let Some(i) = all.iter().position(|p| *p == replaced)
         {
             keep.insert(i);
@@ -297,6 +299,18 @@ impl Store {
         }
     }
     pub fn undo(&self) -> Result<String> {
+        self.undo_at(Local::now())
+    }
+    /// The layout a recent freeze replaced (`undo.json` `replaced`). Only honoured
+    /// for a day: after that, newer autosaves are a better "previous" layout.
+    fn replaced_layout(v: &Value, now: DateTime<Local>) -> Option<PathBuf> {
+        let at = v["at"].as_i64()?;
+        if !(0..REPLACED_FOR_SECS).contains(&(now.timestamp() - at)) {
+            return None;
+        }
+        v["replaced"].as_str().map(PathBuf::from)
+    }
+    pub fn undo_at(&self, now: DateTime<Local>) -> Result<String> {
         let Some(v) = self.get::<Value>("undo.json") else {
             return Ok("nothing to undo".into());
         };
@@ -317,10 +331,8 @@ impl Store {
         // Go back to the layout the freeze replaced, even when it was only the
         // implicit "newest" choice: newer autosaves may have captured a broken
         // state since then (e.g. after a failed thaw at login).
-        let replaced = v["replaced"]
-            .as_str()
-            .map(PathBuf::from)
-            .filter(|p| p.is_file() && self.safe(p).is_ok());
+        let replaced =
+            Self::replaced_layout(&v, now).filter(|p| p.is_file() && self.safe(p).is_ok());
         let current = match replaced {
             Some(p) if self.list("freezes").last() == Some(&p) => String::new(),
             Some(p) => p.to_string_lossy().into_owned(),

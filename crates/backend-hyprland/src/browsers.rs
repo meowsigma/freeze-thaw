@@ -4,7 +4,7 @@ use crate::{
 };
 use anyhow::Result;
 use freeze_thaw_core::{
-    backend::Backend,
+    backend::{Backend, Placement},
     browser_capture::valid_url,
     matching::{BROWSER_ROOTS, browser_family, browser_title, class_key, distinguishable},
     model::{Window, Workspace},
@@ -549,7 +549,12 @@ pub(crate) fn hold_stage(
     }
 }
 
-fn keep_stage(h: &Hyprland, stage: i32, log: &mut Vec<String>) {
+/// Refocus budget for the whole browser restore, so a thaw never fights the
+/// owner for focus: once the stage is lost, stop refocusing.
+fn keep_stage(h: &Hyprland, stage: i32, lost: &mut bool, log: &mut Vec<String>) {
+    if *lost {
+        return;
+    }
     match hold_stage(
         &mut || Ok(h.query::<Workspace>("activeworkspace")?.id),
         &mut || h.scope(stage, None, false),
@@ -560,9 +565,25 @@ fn keep_stage(h: &Hyprland, stage: i32, log: &mut Vec<String>) {
         Hold::Held { refocused } => log.push(format!(
             "browser staging: focus left ws{stage}; refocused ({refocused}x)"
         )),
-        Hold::Lost => log.push(format!(
-            "browser staging: could not keep ws{stage} focused; continuing and placing windows by address"
-        )),
+        Hold::Lost => {
+            *lost = true;
+            log.push(format!(
+                "browser staging: could not keep ws{stage} focused; continuing and placing windows by address"
+            ));
+        }
+    }
+}
+
+/// Keep identified browser windows off target workspaces until placement, even
+/// when focus loss made them map elsewhere.
+fn to_stage(h: &Hyprland, c: &Window, stage: i32, log: &mut Vec<String>) {
+    if c.workspace != stage
+        && let Err(e) = h.place(&c.address, Placement::Workspace(stage))
+    {
+        log.push(format!(
+            "browser staging: moving {} to ws{stage}: {e:#}",
+            c.address
+        ));
     }
 }
 
@@ -583,10 +604,11 @@ pub(crate) fn restore_browsers(
         return Ok(());
     }
     h.scope(stage, None, false)?;
+    let mut lost = false;
     for group in groups {
         let p = &group.profile;
         let w = &saved[group.members[0]];
-        keep_stage(h, stage, log);
+        keep_stage(h, stage, &mut lost, log);
         if let Some(pid) = group.pid {
             owned.track(pid);
         } else if let Some((mode, args)) = &group.bootstrap {
@@ -643,6 +665,7 @@ pub(crate) fn restore_browsers(
                         select_tab(h, want, &c)?;
                         owned.pick(&c.address);
                         log.push(format!("reused browser startup window {}", c.address));
+                        to_stage(h, &c, stage, log);
                         got.insert(i, c);
                     }
                 }
@@ -653,7 +676,7 @@ pub(crate) fn restore_browsers(
                 continue;
             }
             let w = &saved[i];
-            keep_stage(h, stage, log);
+            keep_stage(h, stage, &mut lost, log);
             let older = h.windows()?.into_iter().map(|w| w.address).collect();
             match browser_launch(w, &launches[&i].argv) {
                 Ok(pid) => owned.track(pid),
@@ -666,11 +689,12 @@ pub(crate) fn restore_browsers(
                 select_tab(h, w, &c)?;
                 owned.pick(&c.address);
                 log.push(format!("opened explicit browser window {}", c.address));
+                to_stage(h, &c, stage, log);
                 got.insert(i, c);
             }
         }
         // Keep the stage active through a quiet interval so late windows do not enter the target.
-        keep_stage(h, stage, log);
+        keep_stage(h, stage, &mut lost, log);
         wait_startup(h, p, owned)?;
     }
     Ok(())
