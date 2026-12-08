@@ -3,7 +3,7 @@ mod apps;
 mod hypr;
 mod restore;
 pub use hypr::Hyprland;
-pub use restore::Outcome;
+pub use restore::{Failed, Outcome};
 #[cfg(test)]
 mod browser_tests;
 mod browsers;

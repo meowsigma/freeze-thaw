@@ -46,6 +46,35 @@ fn undoing_freeze_restores_previous_selection() {
     assert!(s.list("freezes").is_empty());
     assert_eq!(s.source().unwrap(), a);
 }
+/// Incident 2026-12-08: after a failed login thaw the owner froze the broken
+/// state; later autosaves captured it too. The pre-restart autosave must survive
+/// thinning, and undo must return to it rather than to the newest broken one.
+#[test]
+fn freeze_after_failed_thaw_keeps_replaced_layout_recoverable() {
+    let temp = Temp::new();
+    let s = &temp.0;
+    let at = |h, m| {
+        Local
+            .with_ymd_and_hms(2026, 12, 8, h, m, 0)
+            .single()
+            .unwrap()
+    };
+    let before = s
+        .snapshot("autosaves", &counted(9), at(0, 1), None)
+        .unwrap();
+    assert_eq!(s.source().unwrap(), before);
+    s.freeze(&counted(3), at(1, 52)).unwrap();
+    for m in [59, 9, 19] {
+        let h = if m == 59 { 1 } else { 2 };
+        s.snapshot("autosaves", &counted(6), at(h, m), None)
+            .unwrap();
+    }
+    // 9 h later the pre-restart autosave shares a day bucket with newer ones.
+    s.prune_autos(at(10, 0), None).unwrap();
+    assert!(before.is_file(), "replaced layout was thinned away");
+    assert_eq!(s.undo().unwrap(), "removed the 01:52 freeze");
+    assert_eq!(s.source().unwrap(), before);
+}
 #[test]
 fn shutdown_drop_does_not_overwrite_recent_autosave() {
     let temp = Temp::new();

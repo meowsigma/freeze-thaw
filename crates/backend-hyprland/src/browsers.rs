@@ -2,7 +2,7 @@ use crate::{
     Hyprland,
     apps::{ProcessClock, argv, home, normalize_argv, parent_pid, proc, spawn, valid_proc_key},
 };
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use freeze_thaw_core::{
     backend::Backend,
     browser_capture::valid_url,
@@ -514,6 +514,61 @@ fn select_tab(h: &Hyprland, w: &Window, c: &Window) -> Result<()> {
     Ok(())
 }
 
+/// Outcome of trying to keep the browser staging workspace active.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Hold {
+    /// The stage was active (possibly after refocusing it).
+    Held { refocused: usize },
+    /// Something kept taking focus; launches continue on whatever is active
+    /// and windows are moved to their targets by address afterwards.
+    Lost,
+}
+
+/// Keep the staging workspace active without ever failing the thaw.
+///
+/// At login, autostarted apps, notifications and the owner's own clicks can
+/// switch workspaces while browsers are staged. Losing the stage only means a
+/// new window may map somewhere else first; every identified window is placed
+/// by address later, so this re-focuses a few times and then carries on.
+pub(crate) fn hold_stage(
+    active: &mut dyn FnMut() -> Result<i32>,
+    refocus: &mut dyn FnMut() -> Result<()>,
+    stage: i32,
+    attempts: usize,
+) -> Hold {
+    let mut refocused = 0;
+    loop {
+        match active() {
+            Ok(id) if id == stage => return Hold::Held { refocused },
+            _ if refocused >= attempts => return Hold::Lost,
+            _ => {}
+        }
+        refocused += 1;
+        let _ = refocus();
+        thread::sleep(Duration::from_millis(60));
+    }
+}
+
+fn keep_stage(h: &Hyprland, stage: i32, log: &mut Vec<String>) {
+    match hold_stage(
+        &mut || Ok(h.query::<Workspace>("activeworkspace")?.id),
+        &mut || h.scope(stage, None, false),
+        stage,
+        3,
+    ) {
+        Hold::Held { refocused: 0 } => {}
+        Hold::Held { refocused } => log.push(format!(
+            "browser staging: focus left ws{stage}; refocused ({refocused}x)"
+        )),
+        Hold::Lost => log.push(format!(
+            "browser staging: could not keep ws{stage} focused; continuing and placing windows by address"
+        )),
+    }
+}
+
+/// Restore browser windows into `got`. Results found before an error are kept
+/// in `got`, so the caller can still place them.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn restore_browsers(
     h: &Hyprland,
     saved: &[Window],
@@ -522,19 +577,16 @@ pub(crate) fn restore_browsers(
     stage: i32,
     owned: &mut Launches,
     log: &mut Vec<String>,
-) -> Result<BTreeMap<usize, Window>> {
-    let mut got = BTreeMap::new();
+    got: &mut BTreeMap<usize, Window>,
+) -> Result<()> {
     if groups.is_empty() {
-        return Ok(got);
+        return Ok(());
     }
     h.scope(stage, None, false)?;
     for group in groups {
         let p = &group.profile;
         let w = &saved[group.members[0]];
-        ensure!(
-            h.query::<Workspace>("activeworkspace")?.id == stage,
-            "browser staging workspace lost focus"
-        );
+        keep_stage(h, stage, log);
         if let Some(pid) = group.pid {
             owned.track(pid);
         } else if let Some((mode, args)) = &group.bootstrap {
@@ -601,11 +653,8 @@ pub(crate) fn restore_browsers(
                 continue;
             }
             let w = &saved[i];
+            keep_stage(h, stage, log);
             let older = h.windows()?.into_iter().map(|w| w.address).collect();
-            ensure!(
-                h.query::<Workspace>("activeworkspace")?.id == stage,
-                "browser staging workspace lost focus"
-            );
             match browser_launch(w, &launches[&i].argv) {
                 Ok(pid) => owned.track(pid),
                 Err(e) => {
@@ -621,7 +670,8 @@ pub(crate) fn restore_browsers(
             }
         }
         // Keep the stage active through a quiet interval so late windows do not enter the target.
+        keep_stage(h, stage, log);
         wait_startup(h, p, owned)?;
     }
-    Ok(got)
+    Ok(())
 }

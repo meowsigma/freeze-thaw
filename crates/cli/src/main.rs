@@ -162,7 +162,7 @@ mod platform {
         status::write_status_for_with_warnings,
         store::{read_snapshot, save},
     };
-    use freeze_thaw_hyprland::Hyprland;
+    use freeze_thaw_hyprland::{Failed, Hyprland};
     use serde_json::{Value, json};
     use std::{
         collections::BTreeSet,
@@ -206,6 +206,18 @@ mod platform {
             source.as_ref().map(|(p, snap)| (p.as_path(), snap)),
             &warnings,
         )
+    }
+    /// Explain how to get back a layout that still had missing windows.
+    pub(crate) fn replaced_note(before: &Value) -> Option<String> {
+        let missing = before["missing"].as_u64().filter(|n| *n > 0)?;
+        let when = before["source"]["when"]
+            .as_str()
+            .and_then(|w| w.get(11..16))
+            .unwrap_or("previous");
+        let what = if missing == 1 { "window" } else { "windows" };
+        Some(format!(
+            ". Your {when} layout ({missing} {what} not open) is still saved: run undo or pick it in the list to restore it"
+        ))
     }
     fn notify(message: &str) {
         let _ = Command::new("notify-send")
@@ -381,7 +393,24 @@ mod platform {
         };
         let plan = h.build_thaw_plan(d, ws)?;
         s.initialize()?;
-        let out = h.execute_thaw(plan)?;
+        let out = match h.execute_thaw(plan) {
+            Ok(out) => out,
+            Err(err) => {
+                // Record failed attempts too, so they can be diagnosed later.
+                // pending-thaw stays set: the windows are still missing.
+                let mut log = err
+                    .downcast_ref::<Failed>()
+                    .map(|f| f.diagnostics.clone())
+                    .unwrap_or_default();
+                log.push(format!("thaw failed: {err:#}"));
+                let _ = s.put(
+                    "last-thaw.json",
+                    &json!({"at":epoch(),"failed":true,"error":format!("{err:#}"),"items":[],"layout":{},"strays":[]}),
+                );
+                let _ = s.set("restore.log", &log.join("\n"));
+                return Err(err);
+            }
+        };
         s.put(
             "last-thaw.json",
             &json!({"at":epoch(),"items":out.items,"layout":out.layout,"strays":out.strays}),
@@ -574,13 +603,20 @@ mod platform {
         let now = Local::now();
         let (message, tell) = match verb {
             Verb::Freeze { name, ws } => {
+                // Note what the current layout is still missing before replacing it,
+                // e.g. a freeze made right after a failed or partial thaw at login.
+                let before = status(&h, s).ok();
                 let d = snapshot(&h, s, name, &ws, now)?;
                 let m = if d.windows.is_empty() {
                     "nothing to freeze (no windows)".into()
                 } else {
                     s.freeze(&d, now)?;
                     fs::File::create(armed())?;
-                    format!("❄ froze {} windows", d.windows.len())
+                    let mut m = format!("❄ froze {} windows", d.windows.len());
+                    if let Some(note) = before.as_ref().and_then(replaced_note) {
+                        m.push_str(&note);
+                    }
+                    m
                 };
                 (m, true)
             }
@@ -763,5 +799,15 @@ mod tests {
     fn workspace_filter_never_silently_broadens_scope() {
         assert!(Cli::try_parse_from(["freeze-thaw", "thaw", "--ws", "7,nope"]).is_err());
         assert!(Cli::try_parse_from(["freeze-thaw", "thaw", "--ws=0"]).is_err());
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn freeze_note_points_back_to_layout_with_missing_windows() {
+        let before = serde_json::json!({"missing":6,"source":{"when":"2026-12-08 00:01:48"}});
+        let note = platform::replaced_note(&before).unwrap();
+        assert!(note.contains("00:01 layout (6 windows not open)"), "{note}");
+        assert!(note.contains("undo"));
+        assert!(platform::replaced_note(&serde_json::json!({"missing":0})).is_none());
+        assert!(platform::replaced_note(&serde_json::json!({"source":null})).is_none());
     }
 }

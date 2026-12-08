@@ -17,6 +17,20 @@ use std::{
     env,
 };
 
+/// A thaw that stopped partway. Carries the diagnostics gathered so far so the
+/// caller can record the failed attempt, not just the final error.
+#[derive(Debug)]
+pub struct Failed {
+    pub error: anyhow::Error,
+    pub diagnostics: Vec<String>,
+}
+impl std::fmt::Display for Failed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:#}", self.error)
+    }
+}
+impl std::error::Error for Failed {}
+
 #[derive(Debug, Default)]
 pub struct Outcome {
     pub reopened: usize,
@@ -44,6 +58,9 @@ struct Run {
     parked: BTreeMap<String, i32>,
     class_windows: BTreeMap<usize, Window>,
     class_indices: BTreeSet<usize>,
+    /// Identified windows (address -> saved target workspace), so a failed
+    /// thaw can still move them off the staging workspace.
+    placed: BTreeMap<String, i32>,
 }
 // Guard the compositor option even when restore returns an error or unwinds.
 struct Animation<'a> {
@@ -163,9 +180,12 @@ impl Hyprland {
                     .iter()
                     .flat_map(|g| g.members.iter().copied())
                     .collect(),
+                placed: BTreeMap::new(),
             };
             let result = (|| {
-                run.browsers = browsers::restore_browsers(
+                // Browser and app-group trouble is per-window: report it and keep
+                // restoring everything else instead of abandoning the thaw.
+                if let Err(e) = browsers::restore_browsers(
                     self,
                     saved,
                     &browsers,
@@ -173,23 +193,43 @@ impl Hyprland {
                     stage,
                     &mut run.owned,
                     &mut out.diagnostics,
-                )?;
-                self.restore_classes(
+                    &mut run.browsers,
+                ) {
+                    out.diagnostics
+                        .push(format!("browser restore stopped early: {e:#}"));
+                }
+                if let Err(e) = self.restore_classes(
                     saved,
                     &classes,
                     &launches,
                     &monitors,
                     &mut run,
                     &mut out.diagnostics,
-                )?;
+                ) {
+                    out.diagnostics
+                        .push(format!("app restore stopped early: {e:#}"));
+                }
+                for (i, c) in run.browsers.iter().chain(run.class_windows.iter()) {
+                    run.placed.insert(c.address.clone(), saved[*i].workspace);
+                }
                 self.park(&mut run, &mut out.diagnostics)?;
                 self.restore_work(
                     saved, work, &monitors, &mut state, &mut out, &mut run, &launches, &cold,
                 )
             })();
+            if let Err(e) = &result {
+                out.diagnostics.push(format!("thaw failed: {e:#}"));
+                self.salvage(&mut run, &mut out.diagnostics);
+            }
             let view = self.return_views(&monitors, focus.as_deref());
             let animations = animation.restore();
-            result?;
+            if let Err(e) = result {
+                return Err(Failed {
+                    error: e,
+                    diagnostics: out.diagnostics,
+                }
+                .into());
+            }
             view?;
             animations?;
             let mut counts = BTreeMap::<_, usize>::new();
@@ -315,6 +355,7 @@ impl Hyprland {
                 match found {
                     Ok(Some(c)) => {
                         run.owned.pick(&c.address);
+                        run.placed.insert(c.address.clone(), ws);
                         self.place(&c.address, Placement::Float(true))?;
                         if c.workspace != ws {
                             self.scope(ws, mon, cold && !has_unrelated)?;
@@ -644,6 +685,46 @@ impl Hyprland {
             }
         }
         Ok(())
+    }
+    /// Best effort after a failed thaw: windows we identified go to their saved
+    /// workspace, anything else we launched is parked as a stray. Never touches
+    /// windows that existed before the thaw.
+    fn salvage(&self, run: &mut Run, log: &mut Vec<String>) {
+        let live = match self.windows() {
+            Ok(live) => live,
+            Err(e) => {
+                log.push(format!("cleanup: listing windows: {e:#}"));
+                return;
+            }
+        };
+        let mut moved = 0;
+        for w in &live {
+            let Some(&ws) = run.placed.get(&w.address) else {
+                continue;
+            };
+            if w.workspace == ws {
+                continue;
+            }
+            match self.place(&w.address, Placement::Workspace(ws)) {
+                Ok(()) => moved += 1,
+                Err(e) => log.push(format!("cleanup {}: {e:#}", w.address)),
+            }
+        }
+        for addr in run.placed.keys() {
+            run.owned.pick(addr);
+        }
+        if let Err(e) = self.park(run, log) {
+            log.push(format!("cleanup: parking strays: {e:#}"));
+        }
+        let left = self.windows().map_or(0, |now| {
+            now.iter()
+                .filter(|w| w.workspace == run.stage && run.placed.contains_key(&w.address))
+                .count()
+        });
+        log.push(format!(
+            "cleanup: moved {moved} identified windows to their workspaces; {left} left on staging ws{}",
+            run.stage
+        ));
     }
     fn park(&self, run: &mut Run, log: &mut Vec<String>) -> Result<()> {
         let current = self.windows()?;

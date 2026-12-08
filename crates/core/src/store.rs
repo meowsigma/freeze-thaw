@@ -197,8 +197,11 @@ impl Store {
         Ok(p)
     }
     pub fn freeze(&self, d: &Snapshot, now: DateTime<Local>) -> Result<()> {
+        // The layout this freeze replaces, resolved even when `current` is "newest".
+        // It is protected from autosave thinning while undo can return to it.
+        let replaced = self.source();
         let p = self.snapshot("freezes", d, now, None)?;
-        self.put("undo.json",&json!({"action":"freeze","file":p,"prev":self.text("current"),"when":now.format("%H:%M").to_string()}))?;
+        self.put("undo.json",&json!({"action":"freeze","file":p,"prev":self.text("current"),"replaced":replaced,"when":now.format("%H:%M").to_string()}))?;
         self.set("current", "")?;
         let unnamed: Vec<_> = self
             .list("freezes")
@@ -258,13 +261,21 @@ impl Store {
     pub fn prune_autos(&self, now: DateTime<Local>, selected: Option<&Path>) -> Result<()> {
         let all = self.list("autosaves");
         let times = all.iter().map(|p| stamp(p)).collect::<Result<Vec<_>>>()?;
-        let keep: HashSet<_> = thin(
+        let mut keep: HashSet<_> = thin(
             now,
             &times,
             all.iter().position(|p| Some(p.as_path()) == selected),
         )
         .into_iter()
         .collect();
+        // Never thin away the layout the last freeze replaced while undo can restore it.
+        if let Some(replaced) = self
+            .get::<Value>("undo.json")
+            .and_then(|u| u["replaced"].as_str().map(PathBuf::from))
+            && let Some(i) = all.iter().position(|p| *p == replaced)
+        {
+            keep.insert(i);
+        }
         for (i, p) in all.iter().enumerate() {
             if !keep.contains(&i) {
                 remove(p)?;
@@ -303,7 +314,19 @@ impl Store {
             Some("use") => "switched back".into(),
             _ => return Ok("nothing to undo".into()),
         };
-        self.set("current", v["prev"].as_str().unwrap_or(""))?;
+        // Go back to the layout the freeze replaced, even when it was only the
+        // implicit "newest" choice: newer autosaves may have captured a broken
+        // state since then (e.g. after a failed thaw at login).
+        let replaced = v["replaced"]
+            .as_str()
+            .map(PathBuf::from)
+            .filter(|p| p.is_file() && self.safe(p).is_ok());
+        let current = match replaced {
+            Some(p) if self.list("freezes").last() == Some(&p) => String::new(),
+            Some(p) => p.to_string_lossy().into_owned(),
+            None => v["prev"].as_str().unwrap_or("").to_owned(),
+        };
+        self.set("current", &current)?;
         self.clear("undo.json")?;
         Ok(message)
     }

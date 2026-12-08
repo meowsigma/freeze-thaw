@@ -2,6 +2,13 @@
 
 All notable changes to Freeze & Thaw are documented here.
 
+## Unreleased
+
+- Hyprland: a workspace change during browser staging (common right after login) no longer aborts the whole thaw. The staging workspace is refocused, and if focus keeps moving, windows are still placed by address. Browser or app-group trouble is reported per window, and everything else is still restored.
+- Hyprland: if a thaw fails partway, windows it already identified are moved to their saved workspaces and other launched windows are parked on the stray workspace instead of being left on the staging workspace.
+- Failed thaws now write `last-thaw.json` (with `failed` and `error`) and `restore.log` with the diagnostics gathered so far.
+- Freezing while the current layout still has missing windows now says how to get it back. `undo` returns to the exact layout the freeze replaced, even when that was the implicit newest autosave, and that autosave is kept from thinning while the undo is available.
+
 ## 0.1.3 - 2026-12-06
 
 - Add native Windows and macOS capture/restore smoke coverage on hosted desktop runners, with bounded CLI calls and retained diagnostics.
