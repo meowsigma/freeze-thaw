@@ -92,7 +92,7 @@ jobs:
             local try
             for try in 1 2 3 4 5; do
               gh run list --commit "$SHA" --workflow "$1" --limit 100 \
-                --json databaseId,attempt,status,conclusion,event && return 0
+                --json databaseId,status,conclusion,event && return 0
               printf 'gh run list failed (try %s/5); retrying\n' "$try" >&2
               sleep 15
             done

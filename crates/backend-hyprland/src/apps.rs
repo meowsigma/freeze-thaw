@@ -428,10 +428,26 @@ fn ssh_positionals(args: &[String]) -> usize {
         }
         if let Some(flags) = a.strip_prefix('-').filter(|f| !f.is_empty()) {
             // Grouped flags: a value option takes the rest, or the next arg.
-            if let Some(i) = flags.find(|c| VALUE.contains(c))
-                && i + 1 == flags.len()
-            {
-                it.next();
+            let Some(i) = flags.find(|c| VALUE.contains(c)) else {
+                continue;
+            };
+            let value = if i + 1 == flags.len() {
+                it.next().map(String::as_str).unwrap_or("")
+            } else {
+                &flags[i + 1..]
+            };
+            // A control command (-O) or an option that runs a command is never
+            // "just connect"; report it as having extra positionals.
+            let runs = |v: &str| {
+                let key = v
+                    .split(['=', ' '])
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                ["remotecommand", "localcommand", "permitlocalcommand"].contains(&key.as_str())
+            };
+            if flags[..=i].contains('O') || (flags.as_bytes()[i] == b'o' && runs(value)) {
+                return usize::MAX;
             }
         } else {
             count += 1;
@@ -800,6 +816,11 @@ mod tests {
             "bash -c 'vim x'",
             "make flash",
             "ssh host reboot",
+            "ssh -O exit host",
+            "ssh -o RemoteCommand=uptime host",
+            "ssh -o 'RemoteCommand uptime' host",
+            "ssh -oLocalCommand=true host",
+            "ssh -o PermitLocalCommand=yes host",
             "ssh -t host tmux attach",
             "tmux",
             "tmux new",
