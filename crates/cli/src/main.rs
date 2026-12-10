@@ -383,9 +383,21 @@ mod platform {
     /// Content of `pending-thaw` after a thaw that left windows missing. The
     /// reminder stays, but the offer was taken, so autosave may run again.
     const PENDING_PARTIAL: &str = "partial";
-    /// Whether login offered a thaw that hasn't been taken, seen or replaced.
-    pub(crate) fn offer_pending(s: &Store) -> bool {
-        s.path("pending-thaw").exists() && s.text("pending-thaw").trim() != PENDING_PARTIAL
+    /// How long an untaken login offer holds autosave back.
+    const OFFER_HOLD_SECS: f64 = 30.0 * 60.0;
+    fn offered_marker(now: f64) -> String {
+        format!("offered {now:.0}")
+    }
+    /// Whether a `pending-thaw` marker holds autosave back at `now`: only an
+    /// `offered <epoch>` marker, and only for 30 minutes after the offer. The
+    /// reminder itself (`partial`, or an empty marker from 0.1.5) never does,
+    /// so an ignored or failed offer can't stop autosave for good.
+    pub(crate) fn offer_holds_autosave(marker: &str, now: f64) -> bool {
+        marker
+            .trim()
+            .strip_prefix("offered ")
+            .and_then(|t| t.trim().parse::<f64>().ok())
+            .is_some_and(|at| now >= at - 60.0 && now - at < OFFER_HOLD_SECS)
     }
     #[derive(Clone, Copy, Debug, PartialEq)]
     pub(crate) enum Recovery {
@@ -393,11 +405,14 @@ mod platform {
         Partial,
         Nothing,
     }
-    pub(crate) fn recovery(reopened: usize, failed: usize) -> Recovery {
-        match (reopened, failed) {
-            (_, 0) => Recovery::Complete,
-            (0, _) => Recovery::Nothing,
-            _ => Recovery::Partial,
+    /// `Nothing` only when no saved window ended up present at all.
+    pub(crate) fn recovery(reopened: usize, open: usize, failed: usize) -> Recovery {
+        if failed == 0 {
+            Recovery::Complete
+        } else if reopened + open == 0 {
+            Recovery::Nothing
+        } else {
+            Recovery::Partial
         }
     }
     /// The thaw summary headline; never says "thawed" when windows are missing.
@@ -420,11 +435,13 @@ mod platform {
                 windows(failed)
             ),
             Recovery::Nothing => format!(
-                "⚠ nothing thawed{scope}: {failed} {} couldn't be reopened ({open} already open). {details}",
+                "⚠ nothing thawed{scope}: {failed} {} couldn't be reopened. {details}",
                 windows(failed)
             ),
         }
     }
+    /// Set once thaw() has told the user that it stopped.
+    static THAW_NOTIFIED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     fn thaw(
         h: &Hyprland,
         s: &Store,
@@ -465,6 +482,7 @@ mod platform {
                 notify(&format!(
                     "Thaw stopped: {err:#}. Details are in restore.log"
                 ));
+                THAW_NOTIFIED.store(true, std::sync::atomic::Ordering::Relaxed);
                 return Err(err);
             }
         };
@@ -475,7 +493,7 @@ mod platform {
         s.set("restore.log", &out.diagnostics.join("\n"))?;
         fs::File::create(armed())?;
         s.set("no-autosave-until", &(epoch() + 300.0).to_string())?;
-        let kind = recovery(out.reopened, out.failed);
+        let kind = recovery(out.reopened, out.open, out.failed);
         if kind == Recovery::Complete {
             s.clear("pending-thaw")?;
         } else if s.path("pending-thaw").exists() {
@@ -524,6 +542,7 @@ mod platform {
     }
     const MONITOR_CAP: Duration = Duration::from_secs(90);
     const CONNECT_POLL: Duration = Duration::from_secs(1);
+    const MONITOR_MIN: Duration = Duration::from_secs(30);
     /// Retry `attempt` until it succeeds or `cap` runs out. At login the
     /// service can start before Hyprland has created its IPC socket.
     fn wait_for<T>(
@@ -668,7 +687,7 @@ mod platform {
         if n == 0 {
             return Ok("nothing missing".into());
         }
-        s.set("pending-thaw", "offered")?;
+        s.set("pending-thaw", &offered_marker(epoch()))?;
         write_status_for_with_warnings(s, &wins, &mons, epoch(), Some((&src, &snap)), &warnings)?;
         let when = snap.saved.get(11..16).unwrap_or("");
         let note = if wait.missing.is_empty() {
@@ -696,7 +715,24 @@ mod platform {
         match prompt_result(result) {
             // The user asked for it, so report a failed restore but don't fail
             // the service: a restart would offer the same thaw again.
-            Prompt::Accepted => Ok(thaw(&h, s, Some(&src), &[], Some(&snap))?.0),
+            Prompt::Accepted => Ok(match thaw(&h, s, Some(&src), &[], Some(&snap)) {
+                Ok((message, kind)) => {
+                    if kind != Recovery::Complete {
+                        notify(&message);
+                    }
+                    message
+                }
+                // Apps may already be starting: a service restart would
+                // re-prompt and could launch duplicates, so report and succeed.
+                Err(err) => {
+                    log_error(s, &err);
+                    let message = format!("thaw failed: {err:#}");
+                    if !THAW_NOTIFIED.load(std::sync::atomic::Ordering::Relaxed) {
+                        notify(&format!("{message}. Details are in restore.log"));
+                    }
+                    message
+                }
+            }),
             Prompt::Shown => Ok("offered a thaw".into()),
             // pending-thaw stays set, so the layout is still the thaw source.
             Prompt::Failed(why) => Err(anyhow::anyhow!(
@@ -711,10 +747,9 @@ mod platform {
             let start = Instant::now();
             let h = wait_for(MONITOR_CAP, CONNECT_POLL, Hyprland::connect)?;
             s.initialize()?;
-            println!(
-                "{}",
-                offer(s, &h, MONITOR_CAP.saturating_sub(start.elapsed()))?
-            );
+            // Monitors still get a fair wait after a late compositor start.
+            let budget = MONITOR_CAP.saturating_sub(start.elapsed()).max(MONITOR_MIN);
+            println!("{}", offer(s, &h, budget)?);
             status(&h, s)?;
             return Ok(());
         }
@@ -799,10 +834,12 @@ mod platform {
                     .next()
                     .and_then(|s| s.parse::<f64>().ok())
                     .unwrap_or_default();
-                let m = if offer_pending(s) {
+                let m = if offer_holds_autosave(&s.text("pending-thaw"), epoch())
+                    && status(&h, s)?["missing"].as_u64().unwrap_or_default() > 0
+                {
                     // Don't let a partial desktop right after boot become the
                     // newest snapshot while the restore offer is outstanding.
-                    "skipped: a login thaw offer is still pending (run thaw, or seen to dismiss it)"
+                    "skipped: a login thaw offer from the last 30 min is still pending (run thaw, or seen to dismiss it)"
                         .into()
                 } else if epoch() < hold {
                     "holding autosave right after a thaw".into()
@@ -944,9 +981,12 @@ mod platform {
         #[test]
         fn thaw_summary_reports_complete_partial_and_nothing() {
             let log = Path::new("/state/restore.log");
-            assert_eq!(recovery(0, 0), Recovery::Complete);
-            assert_eq!(recovery(2, 1), Recovery::Partial);
-            assert_eq!(recovery(0, 1), Recovery::Nothing);
+            assert_eq!(recovery(0, 0, 0), Recovery::Complete);
+            assert_eq!(recovery(0, 3, 0), Recovery::Complete);
+            assert_eq!(recovery(2, 0, 1), Recovery::Partial);
+            // One failure among many already-open windows is partial.
+            assert_eq!(recovery(0, 5, 1), Recovery::Partial);
+            assert_eq!(recovery(0, 0, 1), Recovery::Nothing);
             let all = thaw_headline(Recovery::Complete, "", 2, 1, 0, log);
             assert_eq!(all, "🔥 thawed: reopened 2, 1 were already open");
             let some = thaw_headline(Recovery::Partial, " on workspace 2", 2, 1, 1, log);
@@ -959,23 +999,21 @@ mod platform {
             );
         }
         #[test]
-        fn autosave_holds_only_while_a_login_offer_is_untaken() {
-            let root =
-                std::env::temp_dir().join(format!("freeze-thaw-pending-{}", std::process::id()));
-            let s = Store::new(root.clone());
-            fs::create_dir_all(&root).unwrap();
-            assert!(!offer_pending(&s));
-            s.set("pending-thaw", "offered").unwrap();
-            assert!(offer_pending(&s));
-            // A 0.1.5 marker is empty.
-            s.set("pending-thaw", "").unwrap();
-            assert!(offer_pending(&s));
-            // Thaw taken but windows still missing: reminder only.
-            s.set("pending-thaw", PENDING_PARTIAL).unwrap();
-            assert!(!offer_pending(&s));
-            s.clear("pending-thaw").unwrap();
-            assert!(!offer_pending(&s));
-            fs::remove_dir_all(&root).unwrap();
+        fn autosave_hold_expires_and_ignores_reminder_only_markers() {
+            let now = 1_000_000.0;
+            let marker = offered_marker(now);
+            assert!(offer_holds_autosave(&marker, now));
+            assert!(offer_holds_autosave(&marker, now + 29.0 * 60.0));
+            // Ignored, dismissed or never shown: autosave resumes after 30 min.
+            assert!(!offer_holds_autosave(&marker, now + 30.0 * 60.0));
+            assert!(!offer_holds_autosave(&marker, now + 86400.0));
+            // A marker from far in the future (clock jump) doesn't hold either.
+            assert!(!offer_holds_autosave(&offered_marker(now + 3600.0), now));
+            // 0.1.5's empty marker and the after-thaw reminder never hold.
+            assert!(!offer_holds_autosave("", now));
+            assert!(!offer_holds_autosave("offered", now));
+            assert!(!offer_holds_autosave(PENDING_PARTIAL, now));
+            assert!(!offer_holds_autosave("offered soon", now));
         }
     }
 }

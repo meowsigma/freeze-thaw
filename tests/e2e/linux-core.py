@@ -269,11 +269,29 @@ exit 92
         self.assertIn('no notification daemon', p.stderr)
         self.assertIn('freeze-thaw thaw --dry-run', p.stderr)
         self.assertTrue(json.loads((self.state / 'status.json').read_text())['pending'])
+        self.assertTrue((self.state / 'pending-thaw').read_text().startswith('offered '))
         autosave = self.cli('autosave')
-        self.assertIn('login thaw offer is still pending', autosave.stdout)
+        self.assertIn('is still pending', autosave.stdout)
         self.assertFalse(any((self.state / 'autosaves').glob('*.json')))
         self.cli('seen')
         self.assertNotIn('still pending', self.cli('autosave').stdout)
+
+    def test_stale_or_legacy_offer_markers_do_not_block_autosave(self):
+        import time
+        self.freeze()
+        for marker in ('', f'offered {int(time.time()) - 31 * 60}'):
+            with self.subTest(marker=marker):
+                (self.state / 'pending-thaw').write_text(marker)
+                self.assertNotIn('still pending', self.cli('autosave').stdout)
+                self.assertTrue(json.loads(self.cli('status').stdout)['pending'])
+
+    def test_accepted_login_thaw_that_restores_nothing_does_not_fail_the_service(self):
+        self.freeze(class_='fixture', cmd=['fixture-exe'])
+        self.tool('notify-send', 'echo default')
+        p = self.cli('login', check=False)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn('nothing thawed', p.stdout)
+        self.assertEqual((self.state / 'pending-thaw').read_text(), 'partial')
 
     def test_login_waits_for_a_late_hyprland_socket(self):
         self.freeze()

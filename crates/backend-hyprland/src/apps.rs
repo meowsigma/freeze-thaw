@@ -216,7 +216,8 @@ pub(crate) fn capture(h: &Hyprland, state: &Path, scope: &[i32]) -> Result<Vec<W
                     } else {
                         hermes(&w.title)
                     } {
-                        let cmd = format!("{kind} --resume {id}");
+                        let cmd = shlex::try_join([kind.as_str(), "--resume", id.as_str()])
+                            .unwrap_or_default();
                         cache.insert(k, cmd.clone());
                         cmd
                     } else {
@@ -396,13 +397,18 @@ pub(crate) fn restart_command(cmd: &str) -> Option<String> {
     let program = Path::new(args.first()?).file_name()?.to_str()?;
     let rest = &args[1..];
     let safe = match program {
+        // Bare, or plain file/page operands. Options such as `+cmd`, `-c`,
+        // `-S`, `--headless` or `top -b` can script a one-shot run.
         "nvim" | "vim" | "vi" | "nano" | "htop" | "btop" | "top" | "less" | "man" | "lazygit"
-        | "yazi" => true,
+        | "yazi" => rest
+            .iter()
+            .all(|a| !a.is_empty() && !a.starts_with(['-', '+'])),
         // `ssh host` only: `ssh host command` would run the command again.
         "ssh" => ssh_positionals(rest) == 1,
-        "tmux" => tmux_attaches(rest),
-        "hermes" | "agy" => rest.is_empty() || resume_fields(cmd).is_some(),
-        "claude" => claude_resumes(rest),
+        "tmux" => tmux_restartable(rest),
+        "hermes" => agent_resumes(rest, &["--resume"], true),
+        "agy" => agent_resumes(rest, &["--resume", "--conversation", "-r"], false),
+        "claude" | "maki" => claude_resumes(rest),
         "codex" => {
             rest.is_empty() || matches!(rest, [sub, id] if sub == "resume" && !id.is_empty())
         }
@@ -433,21 +439,83 @@ fn ssh_positionals(args: &[String]) -> usize {
     }
     count
 }
-fn tmux_attaches(args: &[String]) -> bool {
+/// Whether a tmux command only attaches to or creates a named session. A
+/// trailing shell command (or `;` chain) would run again, so it is rejected.
+fn tmux_restartable(args: &[String]) -> bool {
     let mut it = args.iter();
-    while let Some(a) = it.next() {
-        match a.as_str() {
-            "-L" | "-S" | "-f" | "-T" => {
+    let sub = loop {
+        match it.next().map(String::as_str) {
+            Some("-L" | "-S" | "-f" | "-T") => {
                 it.next();
             }
-            a if a.starts_with('-') => {}
-            "attach" | "attach-session" | "a" => return true,
-            // `new -A` attaches when the session already exists.
-            "new" | "new-session" => return it.any(|a| a == "-A"),
-            _ => return false,
+            Some(a) if a.starts_with('-') => {}
+            Some(sub) => break sub,
+            None => return false,
+        }
+    };
+    let (values, attach) = match sub {
+        "attach" | "attach-session" | "a" => ("tcf", true),
+        "new" | "new-session" => ("cefFnstxy", false),
+        _ => return false,
+    };
+    let mut named = attach;
+    while let Some(a) = it.next() {
+        let Some(flags) = a.strip_prefix('-').filter(|f| !f.is_empty()) else {
+            // A positional: a shell command, or a `;` command chain.
+            return false;
+        };
+        for (i, c) in flags.char_indices() {
+            if c == 'A' || c == 's' {
+                named = true;
+            }
+            if values.contains(c) {
+                // The value is the rest of this token, or the next argument.
+                if i + c.len_utf8() == flags.len() && it.next().is_none() {
+                    return false;
+                }
+                break;
+            }
         }
     }
-    false
+    named
+}
+/// hermes/agy: bare, or resuming one session (hermes optionally with a
+/// profile). Any other token (a subcommand, a prompt, `--yolo`) is rejected.
+fn agent_resumes(args: &[String], resume: &[&str], profile: bool) -> bool {
+    let mut it = args.iter();
+    let mut resumed = false;
+    let mut profiled = false;
+    let value = |v: Option<&String>| v.is_some_and(|v| !v.is_empty() && !v.starts_with('-'));
+    while let Some(a) = it.next() {
+        let a = a.as_str();
+        if let Some((key, v)) = a.split_once('=') {
+            let ok = if resume.contains(&key) && !resumed {
+                resumed = true;
+                true
+            } else if profile && key == "--profile" && !profiled {
+                profiled = true;
+                true
+            } else {
+                false
+            };
+            if !ok || v.is_empty() || v.starts_with('-') {
+                return false;
+            }
+        } else if resume.contains(&a) && !resumed {
+            resumed = true;
+            if !value(it.next()) {
+                return false;
+            }
+        } else if profile && matches!(a, "-p" | "--profile") && !profiled {
+            profiled = true;
+            if !value(it.next()) {
+                return false;
+            }
+        } else {
+            return false;
+        }
+    }
+    resumed || !profiled
 }
 fn claude_resumes(args: &[String]) -> bool {
     let mut it = args.iter();
@@ -691,6 +759,27 @@ mod tests {
             ("tmux attach -t work", "tmux attach -t work"),
             ("tmux -L sock a", "tmux -L sock a"),
             ("tmux new -A -s work", "tmux new -A -s work"),
+            ("tmux new -As work", "tmux new -As work"),
+            ("tmux new -s lick-web-v3", "tmux new -s lick-web-v3"),
+            (
+                "tmux new-session -d -s w -c /tmp",
+                "tmux new-session -d -s w -c /tmp",
+            ),
+            (
+                "tmux attach-session -dt work",
+                "tmux attach-session -dt work",
+            ),
+            ("vim notes.md", "vim notes.md"),
+            ("less /var/log/x", "less /var/log/x"),
+            ("maki", "maki"),
+            ("maki --resume abc", "maki --resume abc"),
+            ("maki -c", "maki -c"),
+            ("hermes --resume=s1", "hermes '--resume=s1'"),
+            (
+                "hermes --profile=sandbox --resume s1",
+                "hermes '--profile=sandbox' --resume s1",
+            ),
+            ("agy --conversation x", "agy --conversation x"),
             ("hermes", "hermes"),
             (
                 "hermes -p sandbox --resume 's 1'",
@@ -713,8 +802,33 @@ mod tests {
             "ssh host reboot",
             "ssh -t host tmux attach",
             "tmux",
-            "tmux new -s work",
+            "tmux new",
+            "tmux new -A -s work 'make deploy'",
+            "tmux new -s work rm -rf x",
+            "tmux attach -t work ';' kill-server",
+            "tmux attach \\; kill-server",
             "tmux kill-server",
+            "nvim --headless +PlugInstall +qa",
+            "vim -c '!rm -rf x'",
+            "vim +'!reboot' f",
+            "vim -S script.vim",
+            "vim -es",
+            "nvim -u init.lua",
+            "top -b -n 1",
+            "htop -d 10",
+            "less +F log",
+            "maki 'refactor it'",
+            "maki -p hi",
+            "maki session list",
+            "hermes --resume s1 chat -q 'x'",
+            "hermes --resume s1 --yolo",
+            "hermes -p x --resume s1 -q 'deploy'",
+            "hermes -p sandbox",
+            "hermes --resume s1 --resume s2",
+            "hermes --resume",
+            "hermes --resume -q",
+            "agy --resume x -p 'do it'",
+            "agy --resume x extra",
             "hermes chat -q 'deploy it'",
             "claude 'refactor everything'",
             "claude -p hi",

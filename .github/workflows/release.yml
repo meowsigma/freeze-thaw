@@ -87,14 +87,26 @@ jobs:
           SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
+          # Retry transient API errors instead of failing the release.
+          list_runs() {
+            local try
+            for try in 1 2 3 4 5; do
+              gh run list --commit "$SHA" --workflow "$1" --limit 100 \
+                --json databaseId,attempt,status,conclusion,event && return 0
+              printf 'gh run list failed (try %s/5); retrying\n' "$try" >&2
+              sleep 15
+            done
+            return 1
+          }
           deadline=$((SECONDS + 110 * 60))
           for workflow in ci.yml desktop-smoke.yml; do
             while :; do
-              runs=$(gh run list --commit "$SHA" --workflow "$workflow" --limit 50 \
-                --json databaseId,status,conclusion,event)
+              runs=$(list_runs "$workflow")
+              # Each run is listed once, with the status and conclusion of its
+              # latest attempt, so a re-run that passes replaces the failure.
               # Every run of the workflow for this exact commit (branch and tag
               # pushes) must finish successfully; failure, cancelled, skipped
-              # or no run at all blocks publishing. A successful re-run counts.
+              # or no run at all blocks publishing.
               verdict=$(jq -r 'if length == 0 or any(.[]; .status != "completed") then "waiting"
                 elif all(.[]; .conclusion == "success") then "success"
                 else "failed" end' <<<"$runs")

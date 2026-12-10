@@ -425,7 +425,9 @@ mod tests {
             "rm -rf build",
             "ssh host 'rm -rf x'",
             "claude -p 'delete the repo'",
-            "tmux new -s work",
+            "tmux new -s work make",
+            "vim -c '!rm -rf x'",
+            "hermes --resume s1 --yolo",
             "vim 'unbalanced",
         ] {
             assert_eq!(
