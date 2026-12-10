@@ -183,6 +183,11 @@ impl Hyprland {
                 placed: BTreeMap::new(),
             };
             let result = (|| {
+                if let Some(why) = crate::apps::scope_status() {
+                    out.diagnostics.push(format!(
+                        "apps start without their own scope ({why}); they close if the calling service stops"
+                    ));
+                }
                 // Browser and app-group trouble is per-window: report it and keep
                 // restoring everything else instead of abandoning the thaw.
                 if let Err(e) = browsers::restore_browsers(

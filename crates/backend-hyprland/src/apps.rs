@@ -259,11 +259,25 @@ pub(crate) fn scope_argv(program: &OsStr, args: &[&OsStr]) -> Vec<OsString> {
 /// Whether a user systemd manager can create scopes for launched apps. Checked
 /// once per run; the probe is our own child and is killed if it hangs.
 fn scopes_available() -> bool {
-    static OK: OnceLock<bool> = OnceLock::new();
-    *OK.get_or_init(|| {
+    scope_status().is_none()
+}
+/// Why launched apps can't get their own scope, if they can't. Probed once per
+/// run, with one retry, because a busy user manager at login can be slow.
+pub(crate) fn scope_status() -> Option<&'static str> {
+    static STATUS: OnceLock<Option<&'static str>> = OnceLock::new();
+    *STATUS.get_or_init(|| {
         if env::var_os("FREEZE_THAW_NO_SCOPE").is_some() {
-            return false;
+            return Some("disabled by FREEZE_THAW_NO_SCOPE");
         }
+        if probe_scope() || probe_scope() {
+            None
+        } else {
+            Some("systemd-run --user --scope is unavailable")
+        }
+    })
+}
+fn probe_scope() -> bool {
+    {
         let Ok(mut probe) = Command::new("systemd-run")
             .args(scope_argv(OsStr::new("true"), &[]))
             .stdin(Stdio::null())
@@ -283,12 +297,14 @@ fn scopes_available() -> bool {
         let _ = probe.kill();
         let _ = probe.wait();
         false
-    })
+    }
 }
 /// Restored apps must not belong to our own process group in systemd: when the
 /// login service exits, systemd kills everything left in its cgroup.
 fn detached(command: Command) -> Command {
-    if !scopes_available() {
+    // A missing program must fail here, not later inside systemd-run.
+    let runnable = command.get_program().to_str().is_some_and(executable);
+    if !runnable || !scopes_available() {
         return command;
     }
     let args: Vec<&OsStr> = command.get_args().collect();

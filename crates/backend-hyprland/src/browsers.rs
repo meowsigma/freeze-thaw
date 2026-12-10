@@ -467,7 +467,6 @@ fn find_explicit(
         .map(browser_title)
         .unwrap_or_default();
     let start = Instant::now();
-    let mut single: Option<(String, Instant)> = None;
     while start.elapsed() < Duration::from_secs(10) {
         let mut candidates: Vec<_> = candidates(h, p, owned)?
             .into_iter()
@@ -479,19 +478,6 @@ fn find_explicit(
             if (urls.is_some() && distinguishable(&first) && first == title) || urls.is_none() {
                 return Ok(candidates.pop());
             }
-            // An extension tab can take focus and change the title. One new window
-            // owned by our launch that stays the only one for 2 s is ours.
-            let addr = candidates[0].address.clone();
-            match &single {
-                Some((a, since)) if *a == addr => {
-                    if !title.is_empty() && since.elapsed() >= Duration::from_secs(2) {
-                        return Ok(candidates.pop());
-                    }
-                }
-                _ => single = Some((addr, Instant::now())),
-            }
-        } else {
-            single = None;
         }
         if let Some(want) = &urls
             && !candidates.is_empty()
@@ -542,7 +528,7 @@ fn select_tab(
     h: &Hyprland,
     w: &Window,
     c: &Window,
-    lost: bool,
+    stage: i32,
     log: &mut Vec<String>,
 ) -> Result<()> {
     let Some(urls) = tabs(w) else { return Ok(()) };
@@ -570,9 +556,13 @@ fn select_tab(
         _ => {}
     }
     for _ in 0..3 {
-        // Focusing a window on the stage keeps the user's view; once the stage
-        // is lost, don't pull focus back.
-        if !lost {
+        // Focusing a window on the stage keeps the user's view. Re-read both,
+        // so a workspace switch meanwhile is never pulled back.
+        let on_stage = h
+            .windows()?
+            .iter()
+            .any(|x| x.address == c.address && x.workspace == stage);
+        if on_stage && h.query::<Workspace>("activeworkspace")?.id == stage {
             h.focus(&c.address)?;
         }
         for key in tab_keys(i, urls.len()) {
@@ -768,7 +758,8 @@ pub(crate) fn restore_browsers(
                         owned.pick(&c.address);
                         log.push(format!("reused browser startup window {}", c.address));
                         to_stage(h, &c, stage, log);
-                        select_tab(h, want, &c, lost, log)?;
+                        keep_stage(h, stage, &mut lost, log);
+                        select_tab(h, want, &c, stage, log)?;
                         got.insert(i, c);
                     }
                 }
@@ -793,7 +784,8 @@ pub(crate) fn restore_browsers(
                 owned.pick(&c.address);
                 log.push(format!("opened explicit browser window {}", c.address));
                 to_stage(h, &c, stage, log);
-                select_tab(h, w, &c, lost, log)?;
+                keep_stage(h, stage, &mut lost, log);
+                select_tab(h, w, &c, stage, log)?;
                 got.insert(i, c);
             }
             note_merged(h, w, &before, log);
