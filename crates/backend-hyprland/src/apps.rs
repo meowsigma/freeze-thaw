@@ -13,9 +13,12 @@ use serde_json::{Value, json};
 use std::os::unix::fs::PermissionsExt;
 use std::{
     collections::{HashMap, HashSet},
-    env, fs,
+    env,
+    ffi::{OsStr, OsString},
+    fs,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::OnceLock,
     thread,
     time::{Duration, Instant},
 };
@@ -242,7 +245,68 @@ pub(crate) fn capture(h: &Hyprland, state: &Path, scope: &[i32]) -> Result<Vec<W
     browsers::capture_browser_tabs(&mut wins);
     Ok(wins)
 }
-pub(crate) fn spawn(mut command: Command) -> Result<u32> {
+/// Arguments that run a command in its own transient systemd user scope.
+/// `systemd-run --scope` execs the command in place, so the PID is the app's.
+pub(crate) fn scope_argv(program: &OsStr, args: &[&OsStr]) -> Vec<OsString> {
+    let mut v: Vec<OsString> = ["--user", "--scope", "--quiet", "--collect", "--"]
+        .iter()
+        .map(OsString::from)
+        .collect();
+    v.push(program.to_owned());
+    v.extend(args.iter().map(|a| (*a).to_owned()));
+    v
+}
+/// Whether a user systemd manager can create scopes for launched apps. Checked
+/// once per run; the probe is our own child and is killed if it hangs.
+fn scopes_available() -> bool {
+    static OK: OnceLock<bool> = OnceLock::new();
+    *OK.get_or_init(|| {
+        if env::var_os("FREEZE_THAW_NO_SCOPE").is_some() {
+            return false;
+        }
+        let Ok(mut probe) = Command::new("systemd-run")
+            .args(scope_argv(OsStr::new("true"), &[]))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            return false;
+        };
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(2) {
+            if let Ok(Some(status)) = probe.try_wait() {
+                return status.success();
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        let _ = probe.kill();
+        let _ = probe.wait();
+        false
+    })
+}
+/// Restored apps must not belong to our own process group in systemd: when the
+/// login service exits, systemd kills everything left in its cgroup.
+fn detached(command: Command) -> Command {
+    if !scopes_available() {
+        return command;
+    }
+    let args: Vec<&OsStr> = command.get_args().collect();
+    let mut scoped = Command::new("systemd-run");
+    scoped.args(scope_argv(command.get_program(), &args));
+    for (k, v) in command.get_envs() {
+        match v {
+            Some(v) => scoped.env(k, v),
+            None => scoped.env_remove(k),
+        };
+    }
+    if let Some(dir) = command.get_current_dir() {
+        scoped.current_dir(dir);
+    }
+    scoped
+}
+pub(crate) fn spawn(command: Command) -> Result<u32> {
+    let mut command = detached(command);
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::null())

@@ -209,6 +209,26 @@ pub(crate) enum Mode {
     Legacy,
     Window,
 }
+/// Browser-internal pages that extensions open on their own (an unpacked
+/// `--load-extension` extension can add a welcome tab on every start).
+fn extension_page(url: &str) -> bool {
+    ["chrome-extension:", "moz-extension:", "extension:"]
+        .iter()
+        .any(|scheme| url.starts_with(scheme))
+}
+/// Compare tab lists by real pages only, ignoring extension-opened pages.
+pub(crate) fn same_pages(live: Option<Vec<&str>>, want: &[&str]) -> bool {
+    let pages = |v: &[&str]| -> Vec<String> {
+        v.iter()
+            .filter(|u| !extension_page(u))
+            .map(|u| (*u).to_owned())
+            .collect()
+    };
+    live.is_some_and(|l| {
+        let want = pages(want);
+        !want.is_empty() && pages(&l) == want
+    })
+}
 fn tabs(w: &Window) -> Option<Vec<&str>> {
     w.extra
         .get("tabs")?
@@ -447,6 +467,7 @@ fn find_explicit(
         .map(browser_title)
         .unwrap_or_default();
     let start = Instant::now();
+    let mut single: Option<(String, Instant)> = None;
     while start.elapsed() < Duration::from_secs(10) {
         let mut candidates: Vec<_> = candidates(h, p, owned)?
             .into_iter()
@@ -458,6 +479,19 @@ fn find_explicit(
             if (urls.is_some() && distinguishable(&first) && first == title) || urls.is_none() {
                 return Ok(candidates.pop());
             }
+            // An extension tab can take focus and change the title. One new window
+            // owned by our launch that stays the only one for 2 s is ours.
+            let addr = candidates[0].address.clone();
+            match &single {
+                Some((a, since)) if *a == addr => {
+                    if !title.is_empty() && since.elapsed() >= Duration::from_secs(2) {
+                        return Ok(candidates.pop());
+                    }
+                }
+                _ => single = Some((addr, Instant::now())),
+            }
+        } else {
+            single = None;
         }
         if let Some(want) = &urls
             && !candidates.is_empty()
@@ -470,7 +504,7 @@ fn find_explicit(
             capture_browser_tabs(&mut population);
             if let Some(w) = unique(population.into_iter().filter(|c| {
                 candidates.iter().any(|new| new.address == c.address)
-                    && tabs(c).as_ref() == Some(want)
+                    && same_pages(tabs(c), want)
                     && profile_matches(w, c)
             })) {
                 return Ok(Some(w));
@@ -483,7 +517,34 @@ fn find_explicit(
 fn profile_matches(a: &Window, b: &Window) -> bool {
     meta(a, "browser_profile").is_none_or(|p| meta(b, "browser_profile") == Some(p))
 }
-fn select_tab(h: &Hyprland, w: &Window, c: &Window) -> Result<()> {
+/// Keys that select tab `i` of `n` in Chromium-family browsers.
+pub(crate) fn tab_keys(i: usize, n: usize) -> Vec<&'static str> {
+    const DIGITS: [&str; 8] = ["1", "2", "3", "4", "5", "6", "7", "8"];
+    if i < 8 {
+        vec![DIGITS[i]]
+    } else if i + 1 == n {
+        vec!["9"]
+    } else {
+        let mut keys = vec!["8"];
+        keys.extend((7..i).map(|_| "Page_Down"));
+        keys
+    }
+}
+fn title_of(h: &Hyprland, addr: &str) -> Result<Option<String>> {
+    Ok(h.windows()?
+        .into_iter()
+        .find(|x| x.address == addr)
+        .map(|x| browser_title(&x.title)))
+}
+/// Select the saved active tab and confirm it from the window title, since keys
+/// sent right after a window maps can be dropped while the browser starts.
+fn select_tab(
+    h: &Hyprland,
+    w: &Window,
+    c: &Window,
+    lost: bool,
+    log: &mut Vec<String>,
+) -> Result<()> {
     let Some(urls) = tabs(w) else { return Ok(()) };
     let Some(i) = w
         .extra
@@ -494,24 +555,73 @@ fn select_tab(h: &Hyprland, w: &Window, c: &Window) -> Result<()> {
     else {
         return Ok(());
     };
-    if c.extra
-        .get("active")
-        .and_then(Value::as_u64)
-        .is_some_and(|x| x == i as u64)
-    {
-        return Ok(());
+    let want = w
+        .extra
+        .get("tab_titles")
+        .and_then(|v| v.get(i))
+        .and_then(Value::as_str)
+        .map(browser_title)
+        .filter(|t| distinguishable(t));
+    match &want {
+        Some(t) if title_of(h, &c.address)?.as_ref() == Some(t) => return Ok(()),
+        None if c.extra.get("active").and_then(Value::as_u64) == Some(i as u64) => {
+            return Ok(());
+        }
+        _ => {}
     }
-    if i < 8 {
-        h.shortcut(&c.address, &(i + 1).to_string())?;
-    } else if i + 1 == urls.len() {
-        h.shortcut(&c.address, "9")?;
-    } else {
-        h.shortcut(&c.address, "8")?;
-        for _ in 7..i {
-            h.shortcut(&c.address, "Page_Down")?;
+    for _ in 0..3 {
+        // Focusing a window on the stage keeps the user's view; once the stage
+        // is lost, don't pull focus back.
+        if !lost {
+            h.focus(&c.address)?;
+        }
+        for key in tab_keys(i, urls.len()) {
+            h.shortcut(&c.address, key)?;
+        }
+        let Some(t) = &want else { return Ok(()) };
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(1200) {
+            if title_of(h, &c.address)?.as_ref() == Some(t) {
+                return Ok(());
+            }
+            thread::sleep(Duration::from_millis(150));
         }
     }
+    log.push(format!(
+        "could not confirm tab {} is selected in browser window {}",
+        i + 1,
+        c.address
+    ));
     Ok(())
+}
+/// Diagnose a browser that opened a window's URLs inside an existing window
+/// (seen once after a crash): an older window switched to this window's first tab.
+fn note_merged(h: &Hyprland, w: &Window, before: &[Window], log: &mut Vec<String>) {
+    let Some(first) = w
+        .extra
+        .get("tab_titles")
+        .and_then(|v| v.get(0))
+        .and_then(Value::as_str)
+        .map(browser_title)
+        .filter(|t| distinguishable(t))
+    else {
+        return;
+    };
+    let Ok(now) = h.windows() else { return };
+    for old in before
+        .iter()
+        .filter(|o| class_key(&o.class) == class_key(&w.class) && browser_title(&o.title) != first)
+    {
+        if now
+            .iter()
+            .any(|n| n.address == old.address && browser_title(&n.title) == first)
+        {
+            log.push(format!(
+                "browser also opened {first:?} tabs inside existing window {} (check for duplicated tabs)",
+                old.address
+            ));
+        }
+    }
 }
 
 /// Outcome of trying to keep the browser staging workspace active.
@@ -637,21 +747,14 @@ pub(crate) fn restore_browsers(
                     let title = browser_title(&want.title);
                     let subset = windows
                         .iter()
-                        .filter(|c| {
-                            owned.owns(c)
-                                && class_key(&c.class) == class_key(&want.class)
-                                && browser_title(&c.title) == title
-                        })
+                        .filter(|c| owned.owns(c) && class_key(&c.class) == class_key(&want.class))
+                        // Tab lists identify a window; the title and active tab can be
+                        // changed by an extension page, and select_tab fixes the active tab.
                         .filter(|c| match tabs(want) {
                             Some(wanted) => {
-                                tabs(c) == Some(wanted)
-                                    && profile_matches(want, c)
-                                    && want
-                                        .extra
-                                        .get("active")
-                                        .is_none_or(|active| c.extra.get("active") == Some(active))
+                                same_pages(tabs(c), &wanted) && profile_matches(want, c)
                             }
-                            None => distinguishable(&title),
+                            None => browser_title(&c.title) == title && distinguishable(&title),
                         })
                         .cloned();
                     // Exact tab/profile/active matches are interchangeable. Legacy
@@ -662,10 +765,10 @@ pub(crate) fn restore_browsers(
                         unique(subset)
                     };
                     if let Some(c) = candidate {
-                        select_tab(h, want, &c)?;
                         owned.pick(&c.address);
                         log.push(format!("reused browser startup window {}", c.address));
                         to_stage(h, &c, stage, log);
+                        select_tab(h, want, &c, lost, log)?;
                         got.insert(i, c);
                     }
                 }
@@ -677,7 +780,8 @@ pub(crate) fn restore_browsers(
             }
             let w = &saved[i];
             keep_stage(h, stage, &mut lost, log);
-            let older = h.windows()?.into_iter().map(|w| w.address).collect();
+            let before = h.windows()?;
+            let older = before.iter().map(|w| w.address.clone()).collect();
             match browser_launch(w, &launches[&i].argv) {
                 Ok(pid) => owned.track(pid),
                 Err(e) => {
@@ -686,12 +790,13 @@ pub(crate) fn restore_browsers(
                 }
             }
             if let Some(c) = find_explicit(h, w, p, owned, &older)? {
-                select_tab(h, w, &c)?;
                 owned.pick(&c.address);
                 log.push(format!("opened explicit browser window {}", c.address));
                 to_stage(h, &c, stage, log);
+                select_tab(h, w, &c, lost, log)?;
                 got.insert(i, c);
             }
+            note_merged(h, w, &before, log);
         }
         // Keep the stage active through a quiet interval so late windows do not enter the target.
         keep_stage(h, stage, &mut lost, log);

@@ -199,3 +199,53 @@ fn staging_focus_loss_refocuses_then_continues() {
     );
     assert_eq!(erroring, Hold::Lost);
 }
+
+/// Incident 2026-12-10: the mcp-chrome extension added a welcome tab on start,
+/// so the restored Chromium window's tabs and title no longer matched.
+#[test]
+fn extension_pages_do_not_break_window_identity() {
+    use browsers::same_pages;
+    let want = ["https://claude.ai/duet", "https://railway.com/dashboard"];
+    let live = vec![
+        "chrome-extension://hbdgbgagpkpjffpklnamcljpakneikee/welcome.html",
+        "https://claude.ai/duet",
+        "https://railway.com/dashboard",
+    ];
+    assert!(same_pages(Some(live), &want));
+    assert!(!same_pages(Some(vec!["https://claude.ai/duet"]), &want));
+    assert!(!same_pages(None, &want));
+    let only_ext = ["chrome-extension://x/welcome.html"];
+    assert!(!same_pages(
+        Some(vec!["chrome-extension://x/welcome.html"]),
+        &only_ext
+    ));
+}
+
+#[test]
+fn tab_keys_select_any_index() {
+    use browsers::tab_keys;
+    assert_eq!(tab_keys(0, 12), ["1"]);
+    assert_eq!(tab_keys(7, 12), ["8"]);
+    assert_eq!(tab_keys(11, 12), ["9"]);
+    assert_eq!(tab_keys(9, 12), ["8", "Page_Down", "Page_Down"]);
+}
+
+/// Incident 2026-12-10: apps the login thaw started were killed with the login
+/// service. They must run in their own systemd scope, keeping the app's PID.
+#[test]
+fn launches_run_in_their_own_scope() {
+    use std::ffi::OsStr;
+    let v = crate::apps::scope_argv(OsStr::new("/usr/bin/foot"), &[OsStr::new("--app-id=x")]);
+    assert_eq!(
+        v,
+        [
+            "--user",
+            "--scope",
+            "--quiet",
+            "--collect",
+            "--",
+            "/usr/bin/foot",
+            "--app-id=x"
+        ]
+    );
+}

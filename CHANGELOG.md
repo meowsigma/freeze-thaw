@@ -2,6 +2,13 @@
 
 All notable changes to Freeze & Thaw are documented here.
 
+## Unreleased
+
+- Linux: restored apps now start in their own systemd user scope (`systemd-run --user --scope`) when available. Before, everything the login thaw opened was killed when the login service exited, and Brave crashed. The example login unit also sets `KillMode=process`.
+- Hyprland: browser windows are identified even when an extension opens its own page on start (for example a welcome tab), by ignoring extension pages in tab lists and accepting the single new window a launch created.
+- Hyprland: active-tab selection focuses the window on the staging workspace, confirms the result from the window title, and retries up to 3 times. It reports when it can't confirm.
+- Hyprland: report when a browser opens a restored window's tabs inside an existing window as well.
+
 ## 0.1.4 - 2026-12-08
 
 - Hyprland: a workspace change during browser staging (common right after login) no longer aborts the whole thaw. The staging workspace is refocused, and if focus keeps moving, windows are still placed by address. Browser or app-group trouble is reported per window, and everything else is still restored.

@@ -6,6 +6,8 @@ After=graphical-session-pre.target
 [Service]
 Type=oneshot
 ExecStart=%h/.local/bin/freeze-thaw login
+# Restored apps are started in their own scopes; never kill them with this unit.
+KillMode=process
 
 [Install]
 WantedBy=graphical-session.target
