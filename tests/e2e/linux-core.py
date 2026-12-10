@@ -255,6 +255,53 @@ exit 92
         self.assertIn('preflighting Hyprland IPC', p.stderr)
         self.assertFalse(state.exists(), p.stderr)
 
+    def tool(self, name, body):
+        path = self.tools / name
+        path.write_text('#!/bin/sh\n' + body + '\n')
+        path.chmod(0o700)
+
+    def test_failed_login_prompt_keeps_pending_and_blocks_autosave(self):
+        self.freeze()
+        self.tool('notify-send', 'echo "no notification daemon" >&2; exit 1')
+        p = self.cli('login', check=False)
+        self.assertNotEqual(p.returncode, 0, p.stdout)
+        self.assertNotIn('offered a thaw', p.stdout)
+        self.assertIn('no notification daemon', p.stderr)
+        self.assertIn('freeze-thaw thaw --dry-run', p.stderr)
+        self.assertTrue(json.loads((self.state / 'status.json').read_text())['pending'])
+        autosave = self.cli('autosave')
+        self.assertIn('login thaw offer is still pending', autosave.stdout)
+        self.assertFalse(any((self.state / 'autosaves').glob('*.json')))
+        self.cli('seen')
+        self.assertNotIn('still pending', self.cli('autosave').stdout)
+
+    def test_login_waits_for_a_late_hyprland_socket(self):
+        self.freeze()
+        self.tool('notify-send', 'exit 0')
+        env = dict(self.env, HYPRLAND_INSTANCE_SIGNATURE='late')
+        late = self.root / 'hypr/late'
+        timer = threading.Timer(1.5, lambda: late.symlink_to(self.root / 'hypr/test'))
+        timer.start()
+        self.addCleanup(timer.cancel)
+        p = subprocess.run([BIN, '--state-dir', self.state, 'login'], env=env,
+                           capture_output=True, text=True, timeout=20)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(p.stdout.strip(), 'offered a thaw')
+        self.assertIn('waiting for Hyprland', p.stderr)
+
+    def test_thaw_that_restores_nothing_fails_and_keeps_the_reminder(self):
+        self.freeze(class_='fixture', cmd=['fixture-exe'])
+        self.tool('notify-send', 'exit 0')
+        (self.state / 'pending-thaw').write_text('offered')
+        p = self.cli('thaw', '--quiet', check=False)
+        self.assertNotEqual(p.returncode, 0, p.stdout)
+        self.assertIn('nothing thawed', p.stdout)
+        self.assertNotIn('🔥', p.stdout)
+        self.assertIn('restore.log', p.stdout)
+        self.assertTrue((self.state / 'pending-thaw').exists())
+        # The offer was taken; only the reminder stays, so autosave may run.
+        self.assertNotIn('still pending', self.cli('autosave').stdout)
+
     def test_malformed_monitor_telemetry_fails_preview(self):
         self.freeze()
         self.reply[b'j/monitors'] = None

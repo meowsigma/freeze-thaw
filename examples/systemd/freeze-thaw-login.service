@@ -2,10 +2,17 @@
 Description=Offer to reopen missing Freeze & Thaw windows at desktop login
 PartOf=graphical-session.target
 After=graphical-session-pre.target
+# Bound the retries below: at most 5 starts in 10 minutes.
+StartLimitIntervalSec=600
+StartLimitBurst=5
 
 [Service]
 Type=oneshot
 ExecStart=%h/.local/bin/freeze-thaw login
+# login waits up to 90 s for Hyprland and its monitors. Retry if it still
+# fails, e.g. the compositor or notification daemon wasn't up yet.
+Restart=on-failure
+RestartSec=5
 # Restored apps are started in their own scopes; never kill them with this unit.
 KillMode=process
 

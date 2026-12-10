@@ -71,8 +71,48 @@ jobs:
       - uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3.0.0
         with:
           subject-path: assets/*
+  # Publish only a commit that CI and the native desktop smoke test passed.
+  # Tag pushes start those workflows too, so wait for them (bounded).
+  require-green-ci:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    permissions:
+      actions: read
+    steps:
+      - name: Require successful CI and Desktop smoke runs for this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          GH_NO_UPDATE_NOTIFIER: '1'
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          deadline=$((SECONDS + 110 * 60))
+          for workflow in ci.yml desktop-smoke.yml; do
+            while :; do
+              runs=$(gh run list --commit "$SHA" --workflow "$workflow" --limit 50 \
+                --json databaseId,status,conclusion,event)
+              # Every run of the workflow for this exact commit (branch and tag
+              # pushes) must finish successfully; failure, cancelled, skipped
+              # or no run at all blocks publishing. A successful re-run counts.
+              verdict=$(jq -r 'if length == 0 or any(.[]; .status != "completed") then "waiting"
+                elif all(.[]; .conclusion == "success") then "success"
+                else "failed" end' <<<"$runs")
+              case $verdict in
+                success) printf '%s passed for %s\n' "$workflow" "$SHA"; break ;;
+                failed)
+                  printf '%s did not pass for %s:\n%s\n' "$workflow" "$SHA" "$runs" >&2
+                  exit 1 ;;
+              esac
+              if (( SECONDS >= deadline )); then
+                printf 'Timed out waiting for %s on %s:\n%s\n' "$workflow" "$SHA" "$runs" >&2
+                exit 1
+              fi
+              sleep 60
+            done
+          done
   publish:
-    needs: attest
+    needs: [attest, require-green-ci]
     if: github.ref_type == 'tag' && github.ref_protected
     environment: release
     runs-on: ubuntu-24.04

@@ -2,6 +2,16 @@
 
 All notable changes to Freeze & Thaw are documented here.
 
+## Unreleased
+
+- Linux: the login service now waits (up to the same 90 seconds it already gave monitors) for Hyprland to come up, instead of failing straight away when it starts before the compositor. The login unit also retries on failure (`Restart=on-failure`, `RestartSec=5`, at most 5 starts in 10 minutes) and still uses `KillMode=process`.
+- Linux: if the login notification can't be shown (no `notify-send`, or no notification daemon), `login` now fails with the reason and tells you to run `freeze-thaw thaw --dry-run`, then `freeze-thaw thaw`, instead of saying it offered a thaw. The pending reminder is kept.
+- Linux: a thaw now says whether it restored everything, only some windows, or nothing, and points to `restore.log` when windows couldn't be reopened. These outcomes are shown even with `--quiet`. A thaw that reopened nothing while windows were missing exits with an error, and the pending reminder is only cleared when nothing is missing any more.
+- Linux: autosave is skipped while a login thaw offer is still waiting, so a half-restored desktop right after boot can't become the newest snapshot. Thaw, `seen` or a new freeze ends the wait.
+- Linux: terminals are restored to their working directory without re-running the command that happened to be in the foreground. Only interactive programs that are safe to start again are re-run (editors, pagers, `man`, `htop`/`btop`/`top`, `lazygit`, `yazi`, `ssh host`, `tmux attach`/`new -A`, and agents resuming a session: `hermes`, `agy`, `claude`, `codex`). Saved commands are always shell-quoted, never space-joined, and the dry run lists commands that won't be re-run.
+- Snapshots and state files are flushed to disk before they replace the old file, and the directory is synced afterwards, so a crash or power loss can't leave an empty newest autosave.
+- Release: publishing now waits for the CI and Desktop smoke workflows to pass for the exact commit being released; a failed, cancelled or missing run blocks it.
+
 ## 0.1.5 - 2026-12-10
 
 - Linux: restored apps now start in their own systemd user scope (`systemd-run --user --scope`) when available, and the thaw log says when they cannot. Before, everything the login thaw opened was killed when the login service exited, and Brave crashed. The example login unit also sets `KillMode=process`.

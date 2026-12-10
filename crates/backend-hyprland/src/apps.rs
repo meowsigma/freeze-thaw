@@ -227,9 +227,11 @@ pub(crate) fn capture(h: &Hyprland, state: &Path, scope: &[i32]) -> Result<Vec<W
                             .unwrap_or(kind)
                     });
                 } else {
+                    // Quote, never space-join: restore re-parses this with a
+                    // shell. Whether it is re-run at all is decided at restore.
                     let a = argv(child);
                     if !a.is_empty() {
-                        w.shell_cmd = Some(a.join(" "));
+                        w.shell_cmd = shlex::try_join(a.iter().map(String::as_str)).ok();
                     }
                 }
             }
@@ -381,6 +383,88 @@ pub(crate) fn executable(s: &str) -> bool {
     }
     env::split_paths(&env::var_os("PATH").unwrap_or_else(|| "/bin:/usr/bin".into()))
         .any(|dir| test(dir.join(s)))
+}
+/// The saved terminal command to run again on restore, re-quoted for a shell,
+/// or `None` to restore the terminal to its working directory only.
+///
+/// Whatever happened to be in the foreground when a snapshot was taken (a
+/// package upgrade, `rsync --delete`, `git push`) must never run again on its
+/// own at the next login. Only interactive programs that are safe to start
+/// again are re-run, and agents only to resume a session, never with a prompt.
+pub(crate) fn restart_command(cmd: &str) -> Option<String> {
+    let args = shlex::split(cmd)?;
+    let program = Path::new(args.first()?).file_name()?.to_str()?;
+    let rest = &args[1..];
+    let safe = match program {
+        "nvim" | "vim" | "vi" | "nano" | "htop" | "btop" | "top" | "less" | "man" | "lazygit"
+        | "yazi" => true,
+        // `ssh host` only: `ssh host command` would run the command again.
+        "ssh" => ssh_positionals(rest) == 1,
+        "tmux" => tmux_attaches(rest),
+        "hermes" | "agy" => rest.is_empty() || resume_fields(cmd).is_some(),
+        "claude" => claude_resumes(rest),
+        "codex" => {
+            rest.is_empty() || matches!(rest, [sub, id] if sub == "resume" && !id.is_empty())
+        }
+        _ => false,
+    };
+    safe.then(|| shlex::try_join(args.iter().map(String::as_str)).ok())
+        .flatten()
+}
+fn ssh_positionals(args: &[String]) -> usize {
+    // Options that take a value (ssh(1)).
+    const VALUE: &str = "BbcDEeFIiJLlmOoPpQRSWw";
+    let mut count = 0;
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if a == "--" {
+            return count + it.count();
+        }
+        if let Some(flags) = a.strip_prefix('-').filter(|f| !f.is_empty()) {
+            // Grouped flags: a value option takes the rest, or the next arg.
+            if let Some(i) = flags.find(|c| VALUE.contains(c))
+                && i + 1 == flags.len()
+            {
+                it.next();
+            }
+        } else {
+            count += 1;
+        }
+    }
+    count
+}
+fn tmux_attaches(args: &[String]) -> bool {
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "-L" | "-S" | "-f" | "-T" => {
+                it.next();
+            }
+            a if a.starts_with('-') => {}
+            "attach" | "attach-session" | "a" => return true,
+            // `new -A` attaches when the session already exists.
+            "new" | "new-session" => return it.any(|a| a == "-A"),
+            _ => return false,
+        }
+    }
+    false
+}
+fn claude_resumes(args: &[String]) -> bool {
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--continue" | "-c" => {}
+            "--resume" | "-r" => {
+                if it.next().is_none_or(|id| id.starts_with('-')) {
+                    return false;
+                }
+            }
+            a if a.starts_with("--resume=") => {}
+            // Anything else (a prompt, -p/--print) would act on its own.
+            _ => return false,
+        }
+    }
+    true
 }
 fn resume_fields(cmd: &str) -> Option<(String, String, Option<String>)> {
     let args = shlex::split(cmd)?;
@@ -590,5 +674,57 @@ mod tests {
         );
         assert_eq!(resume_fields("agy --conversation x").unwrap().1, "x");
         assert!(resume_fields("bash -c 'hermes --resume x'").is_none());
+    }
+    #[test]
+    fn only_restart_safe_programs_are_rerun_and_always_requoted() {
+        let rerun = |c: &str| restart_command(c);
+        for (cmd, want) in [
+            ("nvim", "nvim"),
+            ("/usr/bin/vim 'my file'", "/usr/bin/vim 'my file'"),
+            ("htop", "htop"),
+            ("man 5 systemd.unit", "man 5 systemd.unit"),
+            (
+                "ssh -p 2222 -o 'ProxyJump a' host",
+                "ssh -p 2222 -o 'ProxyJump a' host",
+            ),
+            ("ssh -vp 22 host", "ssh -vp 22 host"),
+            ("tmux attach -t work", "tmux attach -t work"),
+            ("tmux -L sock a", "tmux -L sock a"),
+            ("tmux new -A -s work", "tmux new -A -s work"),
+            ("hermes", "hermes"),
+            (
+                "hermes -p sandbox --resume 's 1'",
+                "hermes -p sandbox --resume 's 1'",
+            ),
+            ("agy --resume abc", "agy --resume abc"),
+            ("claude", "claude"),
+            ("claude --resume abc", "claude --resume abc"),
+            ("claude -c", "claude -c"),
+            ("codex resume abc", "codex resume abc"),
+        ] {
+            assert_eq!(rerun(cmd).as_deref(), Some(want), "{cmd}");
+        }
+        for cmd in [
+            "",
+            "sudo vim /etc/fstab",
+            "sudo pacman -Syu",
+            "bash -c 'vim x'",
+            "make flash",
+            "ssh host reboot",
+            "ssh -t host tmux attach",
+            "tmux",
+            "tmux new -s work",
+            "tmux kill-server",
+            "hermes chat -q 'deploy it'",
+            "claude 'refactor everything'",
+            "claude -p hi",
+            "claude --resume",
+            "codex exec 'ship it'",
+            "vim 'unterminated",
+        ] {
+            assert_eq!(rerun(cmd), None, "{cmd}");
+        }
+        // Shell syntax in a legacy space-joined capture stays inert.
+        assert_eq!(rerun("vim a;reboot").as_deref(), Some("vim 'a;reboot'"));
     }
 }

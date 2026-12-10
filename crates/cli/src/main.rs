@@ -328,6 +328,11 @@ mod platform {
                             argv(&l["argv"])
                         );
                     }
+                    if let Some(cmd) = l["command_not_rerun"].as_str() {
+                        println!(
+                            "  saved command not re-run (not on the restart-safe list): {cmd}"
+                        );
+                    }
                 }
             }
             if let Some(browser) = row.get("browser") {
@@ -375,13 +380,58 @@ mod platform {
         }
         Ok(())
     }
+    /// Content of `pending-thaw` after a thaw that left windows missing. The
+    /// reminder stays, but the offer was taken, so autosave may run again.
+    const PENDING_PARTIAL: &str = "partial";
+    /// Whether login offered a thaw that hasn't been taken, seen or replaced.
+    pub(crate) fn offer_pending(s: &Store) -> bool {
+        s.path("pending-thaw").exists() && s.text("pending-thaw").trim() != PENDING_PARTIAL
+    }
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub(crate) enum Recovery {
+        Complete,
+        Partial,
+        Nothing,
+    }
+    pub(crate) fn recovery(reopened: usize, failed: usize) -> Recovery {
+        match (reopened, failed) {
+            (_, 0) => Recovery::Complete,
+            (0, _) => Recovery::Nothing,
+            _ => Recovery::Partial,
+        }
+    }
+    /// The thaw summary headline; never says "thawed" when windows are missing.
+    pub(crate) fn thaw_headline(
+        kind: Recovery,
+        scope: &str,
+        reopened: usize,
+        open: usize,
+        failed: usize,
+        log: &Path,
+    ) -> String {
+        let windows = |n: usize| if n == 1 { "window" } else { "windows" };
+        let details = format!("Details are in {}", log.display());
+        match kind {
+            Recovery::Complete => {
+                format!("🔥 thawed{scope}: reopened {reopened}, {open} were already open")
+            }
+            Recovery::Partial => format!(
+                "⚠ partly thawed{scope}: reopened {reopened}, {open} were already open, {failed} {} couldn't be reopened. {details}",
+                windows(failed)
+            ),
+            Recovery::Nothing => format!(
+                "⚠ nothing thawed{scope}: {failed} {} couldn't be reopened ({open} already open). {details}",
+                windows(failed)
+            ),
+        }
+    }
     fn thaw(
         h: &Hyprland,
         s: &Store,
         path: Option<&Path>,
         ws: &[i32],
         pinned: Option<&Snapshot>,
-    ) -> Result<String> {
+    ) -> Result<(String, Recovery)> {
         let mut warnings = vec![];
         let file = if pinned.is_none() {
             s.resolve_source(path, &mut warnings)?
@@ -393,7 +443,7 @@ mod platform {
         }
         let Some(d) = pinned.or(file.as_ref().map(|(_, snap)| snap)) else {
             s.initialize()?;
-            return Ok("nothing frozen yet".into());
+            return Ok(("nothing frozen yet".into(), Recovery::Complete));
         };
         let plan = h.build_thaw_plan(d, ws)?;
         s.initialize()?;
@@ -425,7 +475,13 @@ mod platform {
         s.set("restore.log", &out.diagnostics.join("\n"))?;
         fs::File::create(armed())?;
         s.set("no-autosave-until", &(epoch() + 300.0).to_string())?;
-        s.clear("pending-thaw")?;
+        let kind = recovery(out.reopened, out.failed);
+        if kind == Recovery::Complete {
+            s.clear("pending-thaw")?;
+        } else if s.path("pending-thaw").exists() {
+            // Windows are still missing: keep the reminder.
+            s.set("pending-thaw", PENDING_PARTIAL)?;
+        }
         let scope = if ws.is_empty() {
             String::new()
         } else {
@@ -439,13 +495,14 @@ mod platform {
                     .join(", ")
             )
         };
-        let mut message = format!(
-            "🔥 thawed{scope}: reopened {}, {} were already open",
-            out.reopened, out.open
+        let mut message = thaw_headline(
+            kind,
+            &scope,
+            out.reopened,
+            out.open,
+            out.failed,
+            &s.path("restore.log"),
         );
-        if out.failed > 0 {
-            message += &format!(", {} couldn't be reopened", out.failed);
-        }
         for stray in out.strays {
             let count = stray["count"].as_u64().unwrap_or(0);
             message += &format!(
@@ -463,9 +520,61 @@ mod platform {
         if !off.is_empty() {
             message += &format!(", layout off on workspace {}", off.join(", "));
         }
-        Ok(message)
+        Ok((message, kind))
     }
     const MONITOR_CAP: Duration = Duration::from_secs(90);
+    const CONNECT_POLL: Duration = Duration::from_secs(1);
+    /// Retry `attempt` until it succeeds or `cap` runs out. At login the
+    /// service can start before Hyprland has created its IPC socket.
+    fn wait_for<T>(
+        cap: Duration,
+        poll: Duration,
+        mut attempt: impl FnMut() -> Result<T>,
+    ) -> Result<T> {
+        let deadline = Instant::now() + cap;
+        let mut logged = false;
+        loop {
+            match attempt() {
+                Ok(v) => return Ok(v),
+                Err(e) if Instant::now() + poll >= deadline => {
+                    return Err(e.context(format!(
+                        "Hyprland was not reachable within {}s",
+                        cap.as_secs()
+                    )));
+                }
+                Err(e) => {
+                    if !std::mem::replace(&mut logged, true) {
+                        eprintln!("waiting for Hyprland: {e:#}");
+                    }
+                    thread::sleep(poll);
+                }
+            }
+        }
+    }
+    #[derive(Debug, PartialEq)]
+    pub(crate) enum Prompt {
+        Accepted,
+        /// Shown, then dismissed or expired.
+        Shown,
+        /// Never shown; carries the reason.
+        Failed(String),
+    }
+    pub(crate) fn prompt_result(result: std::io::Result<std::process::Output>) -> Prompt {
+        match result {
+            Err(e) => Prompt::Failed(format!("notify-send: {e}")),
+            Ok(o) if !o.status.success() => {
+                let err = String::from_utf8_lossy(&o.stderr);
+                let err = err.trim();
+                Prompt::Failed(if err.is_empty() {
+                    format!("notify-send {}", o.status)
+                } else {
+                    format!("notify-send {}: {err}", o.status)
+                })
+            }
+            Ok(o) if String::from_utf8_lossy(&o.stdout).trim() == "default" => Prompt::Accepted,
+            Ok(_) => Prompt::Shown,
+        }
+    }
     const MONITOR_STABLE: Duration = Duration::from_secs(2);
     const MONITOR_POLL: Duration = Duration::from_millis(500);
     struct MonitorWait {
@@ -511,10 +620,10 @@ mod platform {
             timed_out: true,
         }
     }
-    fn offer(s: &Store) -> Result<String> {
+    fn offer(s: &Store, h: &Hyprland, budget: Duration) -> Result<String> {
         let mut warnings = vec![];
         let Some((src, mut snap)) = s.resolve_source(None, &mut warnings)? else {
-            status(&Hyprland::connect()?, s)?;
+            status(h, s)?;
             return Ok("nothing missing".into());
         };
         let required = snap
@@ -523,26 +632,21 @@ mod platform {
             .filter(|w| !w.monitor_name.is_empty())
             .map(|w| w.monitor_name.clone())
             .collect();
-        let wait = wait_for_monitors(
-            &required,
-            MONITOR_CAP,
-            MONITOR_STABLE,
-            MONITOR_POLL,
-            |timeout| {
-                Some(
-                    Hyprland::connect()
-                        .ok()?
-                        .monitors_with_timeout(timeout)
-                        .ok()?
-                        .into_iter()
-                        .map(|m| m.name)
-                        .collect(),
-                )
-            },
-        );
+        let wait = wait_for_monitors(&required, budget, MONITOR_STABLE, MONITOR_POLL, |timeout| {
+            Some(
+                Hyprland::connect()
+                    .ok()?
+                    .monitors_with_timeout(timeout)
+                    .ok()?
+                    .into_iter()
+                    .map(|m| m.name)
+                    .collect(),
+            )
+        });
         if wait.timed_out {
             eprintln!(
-                "monitor wait timed out after 90s; missing monitors: {}",
+                "monitor wait timed out after {}s; missing monitors: {}",
+                MONITOR_CAP.as_secs(),
                 if wait.missing.is_empty() {
                     "none (monitor set did not stabilize)".into()
                 } else {
@@ -564,7 +668,7 @@ mod platform {
         if n == 0 {
             return Ok("nothing missing".into());
         }
-        s.set("pending-thaw", "")?;
+        s.set("pending-thaw", "offered")?;
         write_status_for_with_warnings(s, &wins, &mons, epoch(), Some((&src, &snap)), &warnings)?;
         let when = snap.saved.get(11..16).unwrap_or("");
         let note = if wait.missing.is_empty() {
@@ -577,7 +681,7 @@ mod platform {
         } else {
             format!("{n} windows from your {when} freeze aren't open. Click to thaw.{note}")
         };
-        let stdout = Command::new("notify-send")
+        let result = Command::new("notify-send")
             .args([
                 "-a",
                 "Freeze & thaw",
@@ -588,26 +692,38 @@ mod platform {
                 "❄ Thaw your windows?",
                 &message,
             ])
-            .output()
-            .context("offering thaw via notify-send")?
-            .stdout;
-        if String::from_utf8_lossy(&stdout).trim() == "default" {
-            thaw(&h, s, Some(&src), &[], Some(&snap))
-        } else {
-            Ok("offered a thaw".into())
+            .output();
+        match prompt_result(result) {
+            // The user asked for it, so report a failed restore but don't fail
+            // the service: a restart would offer the same thaw again.
+            Prompt::Accepted => Ok(thaw(&h, s, Some(&src), &[], Some(&snap))?.0),
+            Prompt::Shown => Ok("offered a thaw".into()),
+            // pending-thaw stays set, so the layout is still the thaw source.
+            Prompt::Failed(why) => Err(anyhow::anyhow!(
+                "could not show the login thaw prompt ({why}). {n} saved {} not open; preview with `freeze-thaw thaw --dry-run`, then run `freeze-thaw thaw`",
+                if n == 1 { "window is" } else { "windows are" }
+            )),
         }
     }
     pub fn run(verb: Verb, s: &Store, quiet: bool) -> Result<()> {
+        if matches!(verb, Verb::Login) {
+            // The compositor wait and the monitor wait share one budget.
+            let start = Instant::now();
+            let h = wait_for(MONITOR_CAP, CONNECT_POLL, Hyprland::connect)?;
+            s.initialize()?;
+            println!(
+                "{}",
+                offer(s, &h, MONITOR_CAP.saturating_sub(start.elapsed()))?
+            );
+            status(&h, s)?;
+            return Ok(());
+        }
         let h = Hyprland::connect()?;
         if !matches!(verb, Verb::Thaw { .. }) {
             s.initialize()?;
         }
-        if matches!(verb, Verb::Login) {
-            println!("{}", offer(s)?);
-            status(&h, s)?;
-            return Ok(());
-        }
         let now = Local::now();
+        let mut failed_thaw = None;
         let (message, tell) = match verb {
             Verb::Freeze { name, ws } => {
                 // Note what the current layout is still missing before replacing it,
@@ -627,10 +743,13 @@ mod platform {
                 };
                 (m, true)
             }
-            Verb::Thaw { ws, file, path, .. } => (
-                thaw(&h, s, file.as_deref().or(path.as_deref()), &ws, None)?,
-                true,
-            ),
+            Verb::Thaw { ws, file, path, .. } => {
+                let (m, kind) = thaw(&h, s, file.as_deref().or(path.as_deref()), &ws, None)?;
+                if kind != Recovery::Complete {
+                    failed_thaw = Some(kind);
+                }
+                (m, true)
+            }
             Verb::Undo => (s.undo()?, true),
             Verb::Use { file } => {
                 s.select(&file)?;
@@ -680,7 +799,12 @@ mod platform {
                     .next()
                     .and_then(|s| s.parse::<f64>().ok())
                     .unwrap_or_default();
-                let m = if epoch() < hold {
+                let m = if offer_pending(s) {
+                    // Don't let a partial desktop right after boot become the
+                    // newest snapshot while the restore offer is outstanding.
+                    "skipped: a login thaw offer is still pending (run thaw, or seen to dismiss it)"
+                        .into()
+                } else if epoch() < hold {
                     "holding autosave right after a thaw".into()
                 } else if uptime < 1200.0 && !armed().is_file() {
                     "not yet: freeze/thaw first, or 20 min after boot".into()
@@ -711,9 +835,16 @@ mod platform {
         status(&h, s)?;
         if !message.is_empty() {
             println!("{message}");
-            if tell && !quiet {
+            // A thaw that left windows missing is not an informational notice.
+            if tell && (!quiet || failed_thaw.is_some()) {
                 notify(&message);
             }
+        }
+        if failed_thaw == Some(Recovery::Nothing) {
+            anyhow::bail!(
+                "thaw restored nothing; see {}",
+                s.path("restore.log").display()
+            );
         }
         Ok(())
     }
@@ -761,6 +892,90 @@ mod platform {
             );
             assert!(!result.timed_out);
             assert!(polls >= 4);
+        }
+        #[test]
+        fn login_waits_for_a_late_compositor_within_the_budget() {
+            let mut tries = 0;
+            let got = wait_for(Duration::from_millis(500), Duration::from_millis(5), || {
+                tries += 1;
+                if tries < 4 {
+                    anyhow::bail!("no Hyprland IPC sockets")
+                }
+                Ok(tries)
+            });
+            assert_eq!(got.unwrap(), 4);
+            let start = Instant::now();
+            let err = wait_for::<()>(Duration::from_millis(40), Duration::from_millis(5), || {
+                anyhow::bail!("no Hyprland IPC sockets")
+            })
+            .unwrap_err();
+            assert!(start.elapsed() < Duration::from_secs(2));
+            assert!(
+                format!("{err:#}").contains("no Hyprland IPC sockets"),
+                "{err:#}"
+            );
+        }
+        fn output(code: i32, stdout: &str, stderr: &str) -> std::io::Result<std::process::Output> {
+            use std::os::unix::process::ExitStatusExt;
+            Ok(std::process::Output {
+                status: std::process::ExitStatus::from_raw(code << 8),
+                stdout: stdout.into(),
+                stderr: stderr.into(),
+            })
+        }
+        #[test]
+        fn login_prompt_distinguishes_failed_shown_and_accepted() {
+            assert_eq!(prompt_result(output(0, "default\n", "")), Prompt::Accepted);
+            assert_eq!(prompt_result(output(0, "", "")), Prompt::Shown);
+            assert!(matches!(
+                prompt_result(output(1, "", "no notification daemon")),
+                Prompt::Failed(why) if why.contains("no notification daemon")
+            ));
+            // A failing helper that still prints the action is not an acceptance.
+            assert!(matches!(
+                prompt_result(output(1, "default", "")),
+                Prompt::Failed(_)
+            ));
+            assert!(matches!(
+                prompt_result(Err(std::io::ErrorKind::NotFound.into())),
+                Prompt::Failed(_)
+            ));
+        }
+        #[test]
+        fn thaw_summary_reports_complete_partial_and_nothing() {
+            let log = Path::new("/state/restore.log");
+            assert_eq!(recovery(0, 0), Recovery::Complete);
+            assert_eq!(recovery(2, 1), Recovery::Partial);
+            assert_eq!(recovery(0, 1), Recovery::Nothing);
+            let all = thaw_headline(Recovery::Complete, "", 2, 1, 0, log);
+            assert_eq!(all, "🔥 thawed: reopened 2, 1 were already open");
+            let some = thaw_headline(Recovery::Partial, " on workspace 2", 2, 1, 1, log);
+            assert!(some.starts_with("⚠ partly thawed on workspace 2"), "{some}");
+            assert!(some.contains("1 window couldn't") && some.contains("/state/restore.log"));
+            let none = thaw_headline(Recovery::Nothing, "", 0, 0, 3, log);
+            assert!(
+                !none.contains("🔥") && none.contains("3 windows couldn't"),
+                "{none}"
+            );
+        }
+        #[test]
+        fn autosave_holds_only_while_a_login_offer_is_untaken() {
+            let root =
+                std::env::temp_dir().join(format!("freeze-thaw-pending-{}", std::process::id()));
+            let s = Store::new(root.clone());
+            fs::create_dir_all(&root).unwrap();
+            assert!(!offer_pending(&s));
+            s.set("pending-thaw", "offered").unwrap();
+            assert!(offer_pending(&s));
+            // A 0.1.5 marker is empty.
+            s.set("pending-thaw", "").unwrap();
+            assert!(offer_pending(&s));
+            // Thaw taken but windows still missing: reminder only.
+            s.set("pending-thaw", PENDING_PARTIAL).unwrap();
+            assert!(!offer_pending(&s));
+            s.clear("pending-thaw").unwrap();
+            assert!(!offer_pending(&s));
+            fs::remove_dir_all(&root).unwrap();
         }
     }
 }

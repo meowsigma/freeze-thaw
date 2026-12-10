@@ -404,18 +404,63 @@ fn write(p: &Path, bytes: &[u8]) -> Result<()> {
         let mut file = opts
             .open(&tmp)
             .with_context(|| format!("creating temporary file for {}", p.display()))?;
-        file.write_all(bytes)
+        // Flush the data before the rename makes it visible, so a crash or
+        // power loss can't leave an empty or partial snapshot under the real name.
+        file.write_all(bytes).and_then(|()| file.sync_all())
     }
     .and_then(|()| fs::rename(&tmp, p));
     if result.is_err() {
         let _ = remove(&tmp);
     }
-    result.with_context(|| format!("writing {}", p.display()))
+    result.with_context(|| format!("writing {}", p.display()))?;
+    // Persist the rename itself. Best effort: the data is already safe.
+    sync_dir(p.parent().context("no parent directory")?);
+    Ok(())
+}
+/// Flush a directory entry change (Unix). Other platforms can't open a
+/// directory for syncing, so this is a no-op there.
+fn sync_dir(dir: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        fs::File::open(dir).and_then(|d| d.sync_all()).is_ok()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        true
+    }
 }
 fn remove(p: &Path) -> Result<()> {
     match fs::remove_file(p) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e.into()),
+    }
+}
+#[cfg(test)]
+mod durable_write_tests {
+    use super::*;
+    #[test]
+    fn write_replaces_contents_syncs_and_leaves_no_temp_files() {
+        let root = std::env::temp_dir().join(format!(
+            "freeze-thaw-durable-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let p = root.join("autosaves/a.json");
+        write(&p, b"first").unwrap();
+        write(&p, b"second").unwrap();
+        assert_eq!(fs::read(&p).unwrap(), b"second");
+        let names: Vec<_> = fs::read_dir(p.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["a.json"]);
+        #[cfg(unix)]
+        {
+            assert!(sync_dir(p.parent().unwrap()));
+            assert!(!sync_dir(&root.join("missing")));
+        }
+        fs::remove_dir_all(&root).unwrap();
     }
 }

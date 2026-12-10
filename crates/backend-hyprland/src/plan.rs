@@ -72,6 +72,24 @@ impl Hyprland {
         ))
     }
 }
+/// How a saved foot terminal is reopened: in its saved directory, re-running
+/// the saved command only when it is restart-safe (see `apps::restart_command`).
+pub(crate) fn terminal_argv(e: &Window) -> Vec<String> {
+    let mut argv = vec![
+        "foot".into(),
+        format!(
+            "--working-directory={}",
+            e.cwd
+                .clone()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| apps::home().display().to_string())
+        ),
+    ];
+    if let Some(cmd) = e.shell_cmd.as_deref().and_then(apps::restart_command) {
+        argv.extend(["bash".into(), "-ic".into(), format!("{cmd}; exec bash")]);
+    }
+    argv
+}
 impl ThawPlan {
     fn build(
         snapshot: &Snapshot,
@@ -146,23 +164,11 @@ impl ThawPlan {
             let reason = if !launchable(e) {
                 "restore policy excludes this class".into()
             } else if e.class == "foot" {
-                let mut argv = vec![
-                    "foot".into(),
-                    format!(
-                        "--working-directory={}",
-                        e.cwd
-                            .clone()
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or_else(|| apps::home().display().to_string())
-                    ),
-                ];
-                let shell = e.shell_cmd.as_ref().filter(|s| !s.is_empty());
-                if let Some(cmd) = shell {
-                    argv.extend(["bash".into(), "-ic".into(), format!("{cmd}; exec bash")]);
-                }
+                let argv = terminal_argv(e);
+                let shell = argv.len() > 2;
                 if let Some(binary) = ["foot", "bash"]
                     .into_iter()
-                    .take(if shell.is_some() { 2 } else { 1 })
+                    .take(if shell { 2 } else { 1 })
                     .find(|b| !apps::executable(b))
                 {
                     format!("missing binary: {binary}")
@@ -313,6 +319,12 @@ impl ThawPlan {
             } else if let Decision::Launch(l) = self.decision(i) {
                 row["action"] = json!("will_relaunch");
                 row["launch"] = l.preview();
+                if e.class == "foot"
+                    && let Some(cmd) = e.shell_cmd.as_deref().filter(|c| !c.trim().is_empty())
+                    && apps::restart_command(cmd).is_none()
+                {
+                    row["launch"]["command_not_rerun"] = json!(display_arg(cmd));
+                }
             } else {
                 let reason = &self.reasons[&i];
                 row["action"] = json!("cannot_relaunch");
@@ -395,5 +407,49 @@ mod tests {
             "<data:: redacted URL>"
         );
         assert_eq!(Launch::new(vec![arg.to_owned()]).argv, [arg]);
+    }
+    fn terminal(cmd: &str) -> Window {
+        Window {
+            class: "foot".into(),
+            cwd: Some("/w d".into()),
+            shell_cmd: Some(cmd.into()),
+            ..Window::default()
+        }
+    }
+    #[test]
+    fn terminals_reopen_in_their_directory_without_rerunning_unsafe_commands() {
+        for cmd in [
+            "sudo pacman -Syu",
+            "rsync -a --delete src/ dst/",
+            "git push",
+            "rm -rf build",
+            "ssh host 'rm -rf x'",
+            "claude -p 'delete the repo'",
+            "tmux new -s work",
+            "vim 'unbalanced",
+        ] {
+            assert_eq!(
+                terminal_argv(&terminal(cmd)),
+                ["foot", "--working-directory=/w d"],
+                "{cmd}"
+            );
+        }
+    }
+    #[test]
+    fn restart_safe_terminal_commands_are_requoted_for_the_shell() {
+        let argv = terminal_argv(&terminal("nvim 'my file; rm -rf x'"));
+        assert_eq!(
+            argv,
+            [
+                "foot",
+                "--working-directory=/w d",
+                "bash",
+                "-ic",
+                "nvim 'my file; rm -rf x'; exec bash"
+            ]
+        );
+        // A legacy space-joined capture can't smuggle shell syntax through.
+        let argv = terminal_argv(&terminal("less a;b $(touch x)"));
+        assert_eq!(argv[4], "less 'a;b' '$(touch' 'x)'; exec bash");
     }
 }
