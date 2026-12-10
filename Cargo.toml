@@ -2,7 +2,7 @@
 resolver = "2"
 members = ["crates/core", "crates/backend-hyprland", "crates/cli", "crates/backend-windows", "crates/backend-macos", "crates/backend-desktop"]
 [workspace.package]
-version = "0.1.4"
+version = "0.1.5"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"

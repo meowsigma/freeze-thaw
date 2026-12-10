@@ -2,7 +2,7 @@
 
 All notable changes to Freeze & Thaw are documented here.
 
-## Unreleased
+## 0.1.5 - 2026-12-10
 
 - Linux: restored apps now start in their own systemd user scope (`systemd-run --user --scope`) when available, and the thaw log says when they cannot. Before, everything the login thaw opened was killed when the login service exited, and Brave crashed. The example login unit also sets `KillMode=process`.
 - Hyprland: browser windows are identified even when an extension opens its own page on start (for example a welcome tab), by ignoring extension pages when comparing tab lists.
