@@ -116,6 +116,27 @@ State lives in `$XDG_STATE_HOME/window-layout` or `~/.local/state/window-layout`
 - Browser launches are staged on the lowest-numbered empty normal workspace not being restored. Strays positively identified as belonging to a launch are sent there without following them or forcing them to float. Set `WL_STRAY_WS` to choose an empty workspace explicitly; invalid, occupied, or targeted overrides fail closed. The detection window is bounded, so very late windows or windows without reliable process provenance may remain outside this guarantee.
 - `foot` can restore captured argv or look up `agy` and Hermes sessions. Foot server/child layouts and session discovery on alternate profiles are best effort. Fullscreen modes, groups, special workspaces, app internals, and unsaved application data are not captured.
 
+### Hyprland: limit capture and restore (0.2.0 candidate)
+
+`freeze-thaw scope 1,2,3` sets a persistent workspace selection for manual saves,
+autosaves, login, previews and restores. It filters older snapshots without editing
+them. `scope all` restores the default. Explicit workspace arguments override it
+for that invocation. Check `freeze-thaw thaw --dry-run --json` before restoring.
+
+A thaw keeps its source under `recovery/` in the private state directory (ten
+attempts), separately from rotating autosaves. Preview one with
+`freeze-thaw thaw --file /absolute/path/to/recovery/file.json --dry-run`.
+`last-thaw.json` records per-window verification separately from mapping and
+layout. The last 30 summaries are under `receipts/`. Unconfirmed launches have
+a two-minute retry guard. A partial result warrants inspection, not another
+immediate launch. A staging workspace may remain if extra windows appeared;
+the program doesn't close them. Parked windows are excluded from subsequent
+captures while their compositor, process and window identities still match.
+
+Browser windows with missing tabs or inferred blank pages are not recreated
+as empty substitutes. Old snapshots containing only blank pages lack evidence
+that they were intentional. Re-freeze with known pages to recover that detail.
+
 ## Development
 
 - `crates/core`: serde model, matching, status format, persistence/retention, portable planner, and the `Backend` contract.

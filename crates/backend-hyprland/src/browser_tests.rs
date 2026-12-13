@@ -123,6 +123,7 @@ fn untitled_local_and_data_navigations_have_capture_keys() {
     use snss::Tab;
     assert_eq!(
         tab_title(&Tab {
+            inferred: false,
             title: String::new(),
             url: "file:///path/File%20Proof.html".into()
         }),
@@ -130,6 +131,7 @@ fn untitled_local_and_data_navigations_have_capture_keys() {
     );
     assert_eq!(
         tab_title(&Tab {
+            inferred: false,
             title: String::new(),
             url: "data:text/html,%3CTITLE%3EData%20Proof%3C/TITLE%3E".into()
         }),
@@ -247,5 +249,50 @@ fn launches_run_in_their_own_scope() {
             "/usr/bin/foot",
             "--app-id=x"
         ]
+    );
+}
+
+#[test]
+fn only_confirmed_blank_tabs_are_restorable_and_order_matters() {
+    use freeze_thaw_core::model::Window;
+    use serde_json::json;
+    let mut w = Window {
+        class: "chromium".into(),
+        ..Window::default()
+    };
+    for (k, v) in [
+        ("browser_root", json!("/test")),
+        ("browser_profile", json!("Default")),
+        ("active", json!(0)),
+        ("tabs", json!(["chrome://newtab/"])),
+    ] {
+        w.extra.insert(k.into(), v);
+    }
+    assert!(!super::browsers::restorable(&w));
+    w.extra.insert("tab_evidence".into(), json!("inferred"));
+    assert!(!super::browsers::restorable(&w));
+    w.extra.insert("tab_evidence".into(), json!("journal"));
+    assert!(super::browsers::restorable(&w));
+    w.extra.insert(
+        "tabs".into(),
+        json!(["https://a.test/", "https://b.test/", "https://a.test/"]),
+    );
+    let mut other = w.clone();
+    assert_eq!(
+        super::browsers::outcome(&w, &other).as_deref(),
+        Some("verified")
+    );
+    other.extra.insert("active".into(), json!(2));
+    assert_eq!(
+        super::browsers::outcome(&w, &other).as_deref(),
+        Some("unverified")
+    );
+    other.extra.insert(
+        "tabs".into(),
+        json!(["https://a.test/", "https://a.test/", "https://b.test/"]),
+    );
+    assert_eq!(
+        super::browsers::outcome(&w, &other).as_deref(),
+        Some("failed")
     );
 }

@@ -117,6 +117,14 @@ pub fn capture_browser_tabs(wins: &mut [Window]) {
                     json!(row.tabs.iter().map(tab_title).collect::<Vec<_>>()),
                 );
                 w.extra.insert("active".into(), json!(row.active));
+                w.extra.insert(
+                    "tab_evidence".into(),
+                    json!(if row.tabs.iter().any(|t| t.inferred) {
+                        "inferred"
+                    } else {
+                        "journal"
+                    }),
+                );
             }
         }
     }

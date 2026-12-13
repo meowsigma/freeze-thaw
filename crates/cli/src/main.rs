@@ -24,6 +24,9 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Verb {
+    /// Persist Hyprland workspaces, e.g. scope 1,2,3 or scope all.
+    #[cfg(target_os = "linux")]
+    Scope { value: String },
     /// Save a named or unnamed freeze.
     #[command(alias = "save")]
     Freeze {
@@ -67,6 +70,8 @@ enum Verb {
     /// Show the current snapshot without moving any windows.
     Show,
 }
+#[cfg(target_os = "linux")]
+mod policy;
 fn ws_id(v: &str) -> std::result::Result<i32, String> {
     v.trim()
         .parse::<i32>()
@@ -95,6 +100,10 @@ fn main() -> Result<()> {
         .context("set --state-dir or XDG_STATE_HOME")?;
     let store = Store::new(std::path::absolute(root)?);
     let verb = cli.command.unwrap_or(Verb::Show);
+    #[cfg(target_os = "linux")]
+    if let Verb::Scope { value } = &verb {
+        return policy::configure(&store, value);
+    }
     if matches!(verb, Verb::Show) {
         return show(&store);
     }
@@ -129,7 +138,13 @@ fn show(store: &Store) -> Result<()> {
         return Ok(());
     };
     println!("frozen {} {}", d.saved, d.name.unwrap_or_default());
+    #[cfg(target_os = "linux")]
+    let ids = policy::scope(store, &[])?;
     for e in d.windows {
+        #[cfg(target_os = "linux")]
+        if !ids.is_empty() && !ids.contains(&e.workspace) {
+            continue;
+        }
         println!(
             "ws{} {:14} {} {:?} {:?} {}",
             e.workspace,
@@ -197,6 +212,9 @@ mod platform {
     fn status(h: &Hyprland, s: &Store) -> Result<Value> {
         let mut warnings = vec![];
         let mut source = s.resolve_source(None, &mut warnings)?;
+        if let Some((_, ref mut snap)) = source {
+            policy::prepare(s, snap, &[], h.instance_signature())?;
+        }
         let (wins, mons) = h.status_inputs(source.as_mut().map(|(_, snap)| snap))?;
         write_status_for_with_warnings(
             s,
@@ -237,19 +255,28 @@ mod platform {
         ws: &[i32],
         now: DateTime<Local>,
     ) -> Result<Snapshot> {
+        let ids = policy::scope(s, ws)?;
+        let mut windows = h.capture(&s.root, &ids)?;
+        policy::filter(s, h.instance_signature(), &mut windows);
         Ok(Snapshot {
             saved: now.format("%F %T").to_string(),
             name: name.filter(|n| !n.is_empty()),
-            windows: h.capture(&s.root, ws)?,
-            extra: [("hyprland_instance".into(), json!(h.instance_signature()))].into(),
+            windows,
+            extra: [
+                ("hyprland_instance".into(), json!(h.instance_signature())),
+                ("workspace_scope".into(), json!(ids)),
+            ]
+            .into(),
         })
     }
     pub fn preview(s: &Store, path: Option<&Path>, ws: &[i32], json_out: bool) -> Result<()> {
         let mut warnings = vec![];
-        let mut report = if let Some((path, snapshot)) = s.resolve_source(path, &mut warnings)? {
-            Hyprland::connect()?
-                .build_thaw_plan(&snapshot, ws)?
-                .preview(&path, &snapshot)
+        let mut report = if let Some((path, mut snapshot)) =
+            s.resolve_source(path, &mut warnings)?
+        {
+            let h = Hyprland::connect()?;
+            policy::prepare(s, &mut snapshot, ws, h.instance_signature())?;
+            h.build_thaw_plan(&snapshot, ws)?.preview(&path, &snapshot)
         } else {
             json!({"source":null,"windows":[],"missing_monitors":[],"warnings":["nothing frozen yet"]})
         };
@@ -449,6 +476,8 @@ mod platform {
         ws: &[i32],
         pinned: Option<&Snapshot>,
     ) -> Result<(String, Recovery)> {
+        s.initialize()?;
+        let _guard = policy::lock(s)?;
         let mut warnings = vec![];
         let file = if pinned.is_none() {
             s.resolve_source(path, &mut warnings)?
@@ -462,8 +491,21 @@ mod platform {
             s.initialize()?;
             return Ok(("nothing frozen yet".into(), Recovery::Complete));
         };
-        let plan = h.build_thaw_plan(d, ws)?;
-        s.initialize()?;
+        let mut selected = Snapshot {
+            saved: d.saved.clone(),
+            name: d.name.clone(),
+            extra: d.extra.clone(),
+            windows: d.windows.clone(),
+        };
+        policy::prepare(s, &mut selected, ws, h.instance_signature())?;
+        anyhow::ensure!(
+            !selected.windows.is_empty(),
+            "No saved windows in the selected workspaces"
+        );
+        let plan = h.build_thaw_plan(&selected, ws)?;
+        // Never rotate the original recovery point out of reach during a partial recovery.
+        let recovery_path = policy::protect(s, d)?;
+        let ledger = policy::begin(s, h.instance_signature(), &selected, plan.launching())?;
         let out = match h.execute_thaw(plan) {
             Ok(out) => out,
             Err(err) => {
@@ -473,8 +515,8 @@ mod platform {
                     Some(f) => f.diagnostics.clone(),
                     None => vec![format!("thaw failed: {err:#}")],
                 };
-                let _ = s.put(
-                    "last-thaw.json",
+                let _ = policy::receipt(
+                    s,
                     &json!({"at":epoch(),"failed":true,"error":format!("{err:#}"),"items":[],"layout":{},"strays":[]}),
                 );
                 let _ = s.set("restore.log", &log.join("\n"));
@@ -486,14 +528,31 @@ mod platform {
                 return Err(err);
             }
         };
-        s.put(
-            "last-thaw.json",
-            &json!({"at":epoch(),"items":out.items,"layout":out.layout,"strays":out.strays}),
+        policy::finish(s, ledger, &selected, &out.items, &out.quarantine)?;
+        policy::receipt(
+            s,
+            &json!({"at":epoch(),"recovery":recovery_path.file_name(),"items":out.items,"layout":out.layout,"strays":out.strays}),
         )?;
         s.set("restore.log", &out.diagnostics.join("\n"))?;
         fs::File::create(armed())?;
         s.set("no-autosave-until", &(epoch() + 300.0).to_string())?;
-        let kind = recovery(out.reopened, out.open, out.failed);
+        let degraded = out
+            .items
+            .iter()
+            .filter(|v| {
+                v["state"] == "elsewhere"
+                    || v["verification"].as_str().is_some_and(|s| s != "verified")
+            })
+            .count();
+        let kind = if out.failed == 0
+            && (degraded > 0
+                || !out.strays.is_empty()
+                || out.layout.values().any(|v| v["state"] != "exact"))
+        {
+            Recovery::Partial
+        } else {
+            recovery(out.reopened, out.open, out.failed)
+        };
         if kind == Recovery::Complete {
             s.clear("pending-thaw")?;
         } else if s.path("pending-thaw").exists() {
@@ -521,6 +580,18 @@ mod platform {
             out.failed,
             &s.path("restore.log"),
         );
+        if kind == Recovery::Partial && out.failed == 0 {
+            message = format!(
+                "⚠ Partial restore{scope}: {} reopened, {} already present; {degraded} unverified or elsewhere",
+                out.reopened, out.open
+            );
+        }
+        if kind != Recovery::Complete {
+            message.push_str(&format!(
+                ". Original recovery point: {}",
+                recovery_path.display()
+            ));
+        }
         for stray in out.strays {
             let count = stray["count"].as_u64().unwrap_or(0);
             message += &format!(
@@ -645,6 +716,7 @@ mod platform {
             status(h, s)?;
             return Ok("nothing missing".into());
         };
+        policy::prepare(s, &mut snap, &[], h.instance_signature())?;
         let required = snap
             .windows
             .iter()
@@ -757,6 +829,11 @@ mod platform {
         if !matches!(verb, Verb::Thaw { .. }) {
             s.initialize()?;
         }
+        let _guard = if matches!(verb, Verb::Thaw { .. } | Verb::Status) {
+            None
+        } else {
+            Some(policy::lock(s)?)
+        };
         let now = Local::now();
         let mut failed_thaw = None;
         let (message, tell) = match verb {
@@ -858,7 +935,7 @@ mod platform {
                 };
                 (m, false)
             }
-            Verb::Login => unreachable!(),
+            Verb::Login | Verb::Scope { .. } => unreachable!(),
             Verb::Seen => {
                 s.clear("pending-thaw")?;
                 (String::new(), false)

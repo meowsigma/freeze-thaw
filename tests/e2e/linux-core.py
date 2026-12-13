@@ -80,6 +80,21 @@ class LinuxCore(unittest.TestCase):
     def preview(self):
         return json.loads(self.cli('thaw', '--dry-run', '--json').stdout)
 
+    def test_persistent_scope_limits_old_snapshot_without_modifying_it(self):
+        path = self.freeze()
+        data = json.loads(path.read_text())
+        data['windows'] = [dict(data['windows'][0], workspace=i) for i in range(1, 10)]
+        path.write_text(json.dumps(data))
+        original = path.read_bytes()
+        self.cli('scope', '1,2,3')
+        for _ in range(3):
+            self.assertEqual([w['workspace'] for w in self.preview()['windows']], [1,2,3])
+        self.assertNotEqual(self.cli('scope', '0', check=False).returncode, 0)
+        self.assertEqual(len(self.preview()['windows']), 3)
+        self.cli('scope', 'all')
+        self.assertEqual(len(self.preview()['windows']), 9)
+        self.assertEqual(path.read_bytes(), original)
+
     def test_legacy_browser_status_plan_and_login_agree(self):
         self.freeze(class_='brave-browser', cmd=['brave-browser', '--user-data-dir', str(self.root / 'other')])
         # These marker executables cannot launch a GUI. The offer is dismissed.
@@ -90,7 +105,7 @@ class LinuxCore(unittest.TestCase):
         self.reply[b'j/clients'] = [{'class': 'brave', 'title': 'Example window', 'floating': False,
                                      'at': [0, 0], 'size': [300, 300], 'workspace': {'id': 2},
                                      'monitor': 0, 'pid': 0, 'address': '0x1', 'mapped': True}]
-        self.assertEqual(self.preview()['windows'][0]['action'], 'will_relaunch')
+        self.assertEqual(self.preview()['windows'][0]['action'], 'cannot_relaunch')
         status = json.loads(self.cli('status').stdout)
         login = self.cli('login').stdout
         offered = json.loads((self.state / 'status.json').read_text())
@@ -102,7 +117,7 @@ class LinuxCore(unittest.TestCase):
         if getconf := shutil.which('getconf'):
             (self.tools / 'getconf').symlink_to(getconf)
         path = self.freeze(class_='chromium', title='Saved tab - Chromium', pid=os.getpid(),
-                           address='0x123', cmd=['chromium'])
+                           address='0x123', cmd=['chromium'], tabs=['https://example.test/'], active=0)
         marker = self.tools / 'chromium'
         marker.write_text('#!/bin/sh\nexit 1\n')
         marker.chmod(0o700)

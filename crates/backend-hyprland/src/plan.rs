@@ -91,6 +91,9 @@ pub(crate) fn terminal_argv(e: &Window) -> Vec<String> {
     argv
 }
 impl ThawPlan {
+    pub fn launching(&self) -> impl Iterator<Item = usize> + '_ {
+        self.launches.keys().copied()
+    }
     fn build(
         snapshot: &Snapshot,
         only: &[i32],
@@ -161,7 +164,11 @@ impl ThawPlan {
             if matched[n].is_some() {
                 continue;
             }
-            let reason = if !launchable(e) {
+            let reason = if e.extra.contains_key("restore_pending") {
+                "a recent launch is still unconfirmed; retry after two minutes".into()
+            } else if profiles.contains_key(&n) && !browsers::restorable(e) {
+                "browser has no confirmed restorable pages; not opening a blank substitute".into()
+            } else if !launchable(e) {
                 "restore policy excludes this class".into()
             } else if e.class == "foot" {
                 let argv = terminal_argv(e);
@@ -180,7 +187,10 @@ impl ThawPlan {
                 if let Some(p) = profile {
                     match browsers::launch_args(e, p, Mode::Window) {
                         Some(args) if apps::executable(&args[0]) => {
-                            pending_browser.entry(p.root.clone()).or_default().push(n);
+                            pending_browser
+                                .entry((p.root.clone(), p.name.clone()))
+                                .or_default()
+                                .push(n);
                             launches.insert(n, Launch::new(args));
                             continue;
                         }
@@ -358,7 +368,7 @@ impl ThawPlan {
                     .collect();
                 row["browser"] = json!({"user_data_dir":profile.as_ref().map(|p| &p.root),"profile":profile.as_ref().map(|p| p.name.as_deref().unwrap_or("Default (implicit)")),"tab_count":urls.len(),"active_index":if urls.is_empty() { Value::Null } else { e.extra.get("active").cloned().unwrap_or(json!(0)) },"tabs":titles});
                 if urls.is_empty() {
-                    let warning = "no saved tabs: will rely on browser session restore";
+                    let warning = "no saved tabs: no blank substitute will be launched";
                     row["browser"]["warning"] = json!(warning);
                     warnings.push(format!("ws{} {}: {warning}", e.workspace, e.class));
                 }

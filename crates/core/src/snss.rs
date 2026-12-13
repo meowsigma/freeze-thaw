@@ -9,6 +9,7 @@ use std::{
 const MAX: u64 = 16 * 1024 * 1024;
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct Tab {
+    pub inferred: bool,
     pub url: String,
     pub title: String,
 }
@@ -51,7 +52,15 @@ fn navigation(d: &[u8]) -> Option<(i32, i32, Tab)> {
             .collect::<Vec<_>>(),
     );
     let url = String::from_utf8_lossy(d.get(16..16 + len)?).into_owned();
-    Some((tab, index, Tab { url, title }))
+    Some((
+        tab,
+        index,
+        Tab {
+            url,
+            title,
+            inferred: false,
+        },
+    ))
 }
 pub fn parse(mut d: &[u8]) -> Option<Vec<Session>> {
     if d.get(..4)? != b"SNSS" || !matches!(i32_at(d, 4)?, 1 | 3) {
@@ -138,6 +147,7 @@ pub fn parse(mut d: &[u8]) -> Option<Vec<Session>> {
             .or_else(|| h.nav.last_key_value())
             .map(|(_, v)| v.clone())
             .unwrap_or_else(|| Tab {
+                inferred: true,
                 url: "chrome://newtab/".into(),
                 title: "New Tab".into(),
             });

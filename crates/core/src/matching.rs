@@ -131,7 +131,27 @@ pub fn pair(saved: &[Window], live: &[Window]) -> Vec<Option<usize>> {
                 .extra
                 .get("hyprland_instance")
                 .zip(b.extra.get("hyprland_instance"));
-            let comparable = !browser || session.is_none_or(|(a, b)| a == b);
+            if let Some(binding) = a.extra.get("restore_binding")
+                && binding["address"] == b.address
+                && binding["pid"] == b.pid
+                && binding["class"] == b.class
+                && b.extra
+                    .get("proc_identity")
+                    .is_some_and(|v| v.is_string() && binding["process"] == *v)
+            {
+                scores.push((
+                    true,
+                    true,
+                    true,
+                    true,
+                    Reverse(0u64),
+                    i,
+                    b.address.as_str(),
+                    j,
+                ));
+                continue;
+            }
+            let comparable = session.is_none_or(|(a, b)| a == b);
             let address = comparable && !a.address.is_empty() && a.address == b.address;
             let pid = comparable && a.pid != 0 && a.pid == b.pid;
             if browser {
@@ -150,7 +170,10 @@ pub fn pair(saved: &[Window], live: &[Window]) -> Vec<Option<usize>> {
                     && equal("active");
                 if !same_process
                     && (profiles_conflict(a, b)
-                        || title_a != title_b
+                        || (a.extra.contains_key("tabs")
+                            && b.extra.contains_key("tabs")
+                            && !equal("tabs"))
+                        || (title_a != title_b && !exact_tabs)
                         || (generic_title(&title_a) && !exact_tabs))
                 {
                     continue;

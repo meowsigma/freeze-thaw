@@ -41,6 +41,8 @@ pub struct Outcome {
     pub layout: BTreeMap<i32, Value>,
     pub diagnostics: Vec<String>,
     pub strays: Vec<Value>,
+    pub quarantine: Vec<Value>,
+    addresses: BTreeMap<usize, String>,
 }
 #[derive(Default)]
 struct Work {
@@ -110,6 +112,11 @@ impl Hyprland {
         let mut work = BTreeMap::<i32, Work>::new();
         let mut state = BTreeMap::new();
         let mut out = Outcome::default();
+        for (i, j) in matched.iter().enumerate() {
+            if let Some(j) = j {
+                out.addresses.insert(i, existing[*j].address.clone());
+            }
+        }
         for (n, e) in saved.iter().enumerate().filter(|(_, e)| launchable(e)) {
             let w = work.entry(e.workspace).or_default();
             let status = match matched[n] {
@@ -237,6 +244,14 @@ impl Hyprland {
             }
             view?;
             animations?;
+            for w in self.windows()? {
+                if (run.parked.contains_key(&w.address)
+                    || (w.workspace == run.stage && run.owned.owns(&w)))
+                    && let Some(binding) = binding(&w)
+                {
+                    out.quarantine.push(binding);
+                }
+            }
             let mut counts = BTreeMap::<_, usize>::new();
             for ws in run.parked.values() {
                 *counts.entry(*ws).or_default() += 1;
@@ -261,14 +276,32 @@ impl Hyprland {
                 out.layout.insert(*ws, layout(&diff, missing, false));
             }
         }
-        for (i, s) in state {
+        let mut final_windows = self.windows()?;
+        if saved.iter().any(|w| w.extra.contains_key("tabs")) {
+            browsers::add_identities(&mut final_windows);
+            browsers::capture_browser_tabs(&mut final_windows);
+        }
+        for (i, mut s) in state {
+            let live = out
+                .addresses
+                .get(&i)
+                .and_then(|addr| final_windows.iter().find(|c| c.address == *addr));
+            if matches!(s, "open" | "reopened")
+                && live.is_none_or(|c| c.workspace != saved[i].workspace)
+            {
+                s = "failed";
+            }
+            let verification = live.and_then(|c| browsers::outcome(&saved[i], c));
+            if let Some(value) = verification.as_deref().filter(|v| *v != "verified") {
+                out.diagnostics.push(format!("saved#{i}: {value}"));
+            }
             match s {
                 "reopened" => out.reopened += 1,
                 "failed" => out.failed += 1,
                 _ => out.open += 1,
             }
             out.items
-                .push(json!({"name":label(&saved[i]),"ws":saved[i].workspace,"state":s}));
+                .push(json!({"slot":i,"name":label(&saved[i]),"ws":saved[i].workspace,"state":s,"verification":verification,"binding":live.and_then(binding)}));
         }
         Ok(out)
     }
@@ -482,6 +515,7 @@ impl Hyprland {
         }
         self.park(run, &mut out.diagnostics)?;
         for (ws, known, fresh, mon, cold, mut missing) in verify {
+            out.addresses.extend(known.clone());
             let mut current = self.settle(ws)?;
             let misplaced: Vec<_> = fresh
                 .iter()
@@ -735,7 +769,11 @@ impl Hyprland {
         let current = self.windows()?;
         let pending: Vec<_> = current
             .iter()
-            .filter(|w| run.owned.owns(w) && !run.parked.contains_key(&w.address))
+            .filter(|w| {
+                run.owned.owns(w)
+                    && w.workspace == run.stage
+                    && !run.parked.contains_key(&w.address)
+            })
             .collect();
         if pending.is_empty() {
             return Ok(());
@@ -778,6 +816,7 @@ impl Hyprland {
             |i: &i32| (4..i32::MAX).contains(i) && !occupied.contains(i) && !target.contains(i);
         let dest = requested
             .filter(available)
+            .or_else(|| available(&run.stage).then_some(run.stage))
             .or_else(|| run.parked.values().copied().filter(available).min())
             .or_else(|| planner::stray_workspace(&occupied, &target, None))
             .context("no empty workspace for strays")?;
@@ -894,6 +933,11 @@ impl Hyprland {
         }
         Ok(())
     }
+}
+fn binding(w: &Window) -> Option<Value> {
+    Some(
+        json!({"address":w.address,"pid":w.pid,"process":apps::valid_proc_key(w.pid)?,"class":w.class}),
+    )
 }
 fn layout(diff: &planner::LayoutDiff, missing: usize, retried: bool) -> Value {
     json!({"state":if diff.different.is_empty()&&diff.extra_tiled==0&&missing==0 {"exact"} else {"off"},"retried":retried,"different":diff.different.len(),"extra_tiled":diff.extra_tiled,"missing":missing})

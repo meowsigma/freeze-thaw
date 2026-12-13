@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     env, fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::Command,
     thread,
     time::{Duration, Instant},
@@ -127,6 +127,14 @@ pub(crate) fn matching_inputs(
     const INSTANCE: &str = "hyprland_instance";
     add_saved_identities(saved);
     add_identities(live);
+    if saved.iter().any(|w| w.extra.contains_key("tabs")) {
+        capture_browser_tabs(live);
+    }
+    for w in live.iter_mut() {
+        if let Some(key) = valid_proc_key(w.pid) {
+            w.extra.insert("proc_identity".into(), json!(key));
+        }
+    }
     let live_instance = json!(live_instance);
     for w in live.iter_mut() {
         w.extra.insert(INSTANCE.into(), live_instance.clone());
@@ -228,6 +236,47 @@ pub(crate) fn same_pages(live: Option<Vec<&str>>, want: &[&str]) -> bool {
         let want = pages(want);
         !want.is_empty() && pages(&l) == want
     })
+}
+pub(crate) fn restorable(w: &Window) -> bool {
+    tabs(w).is_some_and(|pages| {
+        meta(w, "tab_evidence") != Some("inferred")
+            && pages.iter().any(|u| !extension_page(u))
+            && (meta(w, "tab_evidence") == Some("journal")
+                || !pages
+                    .iter()
+                    .all(|u| matches!(*u, "chrome://newtab/" | "brave://newtab/" | "about:blank")))
+    })
+}
+fn selected_page(w: &Window) -> Option<usize> {
+    let pages = tabs(w)?;
+    let index = usize::try_from(w.extra.get("active")?.as_u64()?).ok()?;
+    if extension_page(pages.get(index)?) {
+        return None;
+    }
+    Some(pages[..index].iter().filter(|u| !extension_page(u)).count())
+}
+pub(crate) fn outcome(w: &Window, c: &Window) -> Option<String> {
+    if !w.extra.contains_key("tabs") && browser_family(w).is_none() {
+        return None;
+    }
+    let status = if !restorable(w)
+        || tabs(c).is_none()
+        || meta(c, "tab_evidence") == Some("inferred")
+        || meta(w, "browser_profile").is_none()
+        || meta(w, "browser_root").is_none()
+    {
+        "unverified"
+    } else if meta(w, "browser_root") != meta(c, "browser_root")
+        || !profile_matches(w, c)
+        || !same_pages(tabs(c), &tabs(w)?)
+    {
+        "failed"
+    } else if selected_page(w).is_some() && selected_page(w) == selected_page(c) {
+        "verified"
+    } else {
+        "unverified"
+    };
+    Some(status.into())
 }
 fn tabs(w: &Window) -> Option<Vec<&str>> {
     w.extra
@@ -459,26 +508,12 @@ fn find_explicit(
     older: &HashSet<String>,
 ) -> Result<Option<Window>> {
     let urls = tabs(w);
-    let first = w
-        .extra
-        .get("tab_titles")
-        .and_then(|v| v.get(0))
-        .and_then(Value::as_str)
-        .map(browser_title)
-        .unwrap_or_default();
     let start = Instant::now();
     while start.elapsed() < Duration::from_secs(10) {
-        let mut candidates: Vec<_> = candidates(h, p, owned)?
+        let candidates: Vec<_> = candidates(h, p, owned)?
             .into_iter()
             .filter(|c| !older.contains(&c.address) && class_key(&w.class) == class_key(&c.class))
             .collect();
-        // The explicit command supplies exact URLs; accept one new PID/profile window once its first tab title resolves.
-        if candidates.len() == 1 {
-            let title = browser_title(&candidates[0].title);
-            if (urls.is_some() && distinguishable(&first) && first == title) || urls.is_none() {
-                return Ok(candidates.pop());
-            }
-        }
         if let Some(want) = &urls
             && !candidates.is_empty()
         {
@@ -731,6 +766,10 @@ pub(crate) fn restore_browsers(
                 }
             } else {
                 let mut windows = wait_startup(h, p, owned)?;
+                if windows.is_empty() {
+                    log.push("startup unconfirmed; suppressed duplicate fallback".into());
+                    continue;
+                }
                 capture_browser_tabs(&mut windows);
                 for &i in &group.members {
                     let want = &saved[i];
@@ -771,7 +810,36 @@ pub(crate) fn restore_browsers(
             }
             let w = &saved[i];
             keep_stage(h, stage, &mut lost, log);
-            let before = h.windows()?;
+            // Delayed startup can deliver another saved window while its sibling is being placed.
+            let mut before = h.windows()?;
+            add_identities(&mut before);
+            capture_browser_tabs(&mut before);
+            if let Some(c) = before
+                .iter()
+                .filter(|c| {
+                    owned.owns(c)
+                        && class_key(&w.class) == class_key(&c.class)
+                        && meta(c, "browser_root").is_some_and(|v| Path::new(v) == p.root)
+                        && profile_matches(w, c)
+                        && tabs(w).is_some_and(|urls| same_pages(tabs(c), &urls))
+                })
+                .min_by_key(|c| &c.address)
+            {
+                owned.pick(&c.address);
+                to_stage(h, c, stage, log);
+                keep_stage(h, stage, &mut lost, log);
+                select_tab(h, w, c, stage, log)?;
+                got.insert(i, c.clone());
+                continue;
+            }
+            if before.iter().any(|c| {
+                owned.owns(c)
+                    && meta(c, "browser_root").is_some_and(|v| Path::new(v) == p.root)
+                    && tabs(c).is_none()
+            }) {
+                log.push("unresolved startup window; suppressed duplicate launch".into());
+                continue;
+            }
             let older = before.iter().map(|w| w.address.clone()).collect();
             match browser_launch(w, &launches[&i].argv) {
                 Ok(pid) => owned.track(pid),
