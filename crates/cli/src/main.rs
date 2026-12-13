@@ -30,6 +30,10 @@ enum Verb {
     /// Save a named or unnamed freeze.
     #[command(alias = "save")]
     Freeze {
+        /// Check foreground agent sessions without saving or moving windows.
+        #[cfg(target_os = "linux")]
+        #[arg(long, conflicts_with = "name")]
+        check_agents: bool,
         #[arg(long)]
         name: Option<String>,
         #[arg(long,value_delimiter=',',value_parser=ws_id)]
@@ -117,6 +121,15 @@ fn main() -> Result<()> {
     } = &verb
     {
         return platform::preview(&store, file.as_deref().or(path.as_deref()), ws, *json);
+    }
+    #[cfg(target_os = "linux")]
+    if let Verb::Freeze {
+        check_agents: true,
+        ws,
+        ..
+    } = &verb
+    {
+        return platform::check_agents(&store, ws);
     }
     let result = platform::run(verb, &store, cli.quiet);
     #[cfg(target_os = "linux")]
@@ -240,6 +253,50 @@ mod platform {
         Some(format!(
             ". Your {when} layout ({missing} {what} not open) is still saved: run undo or pick it in the list to restore it"
         ))
+    }
+    fn agent_note(wins: &[freeze_thaw_core::model::Window], verbose: bool) -> String {
+        let mut issues = Vec::new();
+        let mut verified = 0;
+        let mut total = 0;
+        for w in wins.iter().filter(|w| w.class == "foot") {
+            if let Some(slot) = w.extra.get("agent_slot") {
+                total += 1;
+                let agent = slot["agent"].as_str().unwrap_or("agent");
+                if slot["confidence"] == "verified"
+                    && slot["session"].is_object()
+                    && w.shell_cmd
+                        .as_deref()
+                        .is_some_and(|c| c.starts_with("ft-session-v1:"))
+                {
+                    verified += 1;
+                    if verbose {
+                        issues.push(format!("ws{} {agent}: verified", w.workspace));
+                    }
+                } else {
+                    issues.push(format!("ws{} {agent}: directory only", w.workspace));
+                }
+            } else if w.extra.contains_key("foreground_unknown")
+                || w.extra.contains_key("agent_failed")
+            {
+                issues.push(format!("ws{}: terminal unverified", w.workspace));
+            }
+        }
+        if total == 0 && issues.is_empty() && !verbose {
+            return String::new();
+        }
+        let mut text = format!("{verified}/{total} agent sessions verified");
+        if !issues.is_empty() {
+            text.push_str(": ");
+            text.push_str(&issues.join("; "));
+        }
+        text
+    }
+    pub fn check_agents(s: &Store, ws: &[i32]) -> Result<()> {
+        let h = Hyprland::connect()?;
+        let mut wins = h.check_agents(&policy::scope(s, ws)?)?;
+        policy::filter(s, h.instance_signature(), &mut wins)?;
+        println!("{}", agent_note(&wins, true));
+        Ok(())
     }
     fn notify(message: &str) {
         let _ = Command::new("notify-send")
@@ -850,7 +907,7 @@ mod platform {
         let now = Local::now();
         let mut failed_thaw = None;
         let (message, tell) = match verb {
-            Verb::Freeze { name, ws } => {
+            Verb::Freeze { name, ws, .. } => {
                 // Note what the current layout is still missing before replacing it,
                 // e.g. a freeze made right after a failed or partial thaw at login.
                 let before = status(&h, s).ok();
@@ -861,6 +918,11 @@ mod platform {
                     s.freeze(&d, now)?;
                     fs::File::create(armed())?;
                     let mut m = format!("❄ froze {} windows", d.windows.len());
+                    let note = agent_note(&d.windows, false);
+                    if !note.is_empty() {
+                        m.push_str(" · ");
+                        m.push_str(&note);
+                    }
                     if let Some(note) = before.as_ref().and_then(replaced_note) {
                         m.push_str(&note);
                     }
@@ -980,6 +1042,20 @@ mod platform {
         use super::*;
         fn set(items: &[&str]) -> BTreeSet<String> {
             items.iter().map(|s| s.to_string()).collect()
+        }
+        #[test]
+        fn incomplete_capture_reports_workspace_without_private_data() {
+            let mut w = freeze_thaw_core::model::Window {
+                class: "foot".into(),
+                workspace: 3,
+                ..Default::default()
+            };
+            w.extra.insert(
+                "agent_slot".into(),
+                json!({"agent":"hermes","confidence":"directory_only"}),
+            );
+            let text = agent_note(&[w], false);
+            assert!(text.contains("0/1") && text.contains("ws3 hermes: directory only"));
         }
         #[test]
         fn wait_uses_last_successful_observation_at_cap() {

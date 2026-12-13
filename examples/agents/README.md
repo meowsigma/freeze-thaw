@@ -4,7 +4,13 @@ Freeze & Thaw does not install hooks, modify shell configuration or read chat me
 When there is no verified identity, a Foot terminal can reopen at its directory only.
 Look at `verification` in `last-thaw.json`, not just the count of reopened windows.
 
-- **Hermes**: a single CLI/TUI ownership entry under the profile's `runtime/active_sessions.json`
+Run `freeze-thaw freeze --check-agents` to inspect scoped Foot terminals without
+saving a freeze. No conversation IDs or prompts appear in this check. A verified
+capture identifies the persisted session; thaw independently checks attachment.
+
+- **Hermes**: the foreground Node TUI publishes the current ID in a private
+  per-process file. Freeze rereads it across the database check to catch switches.
+  For other frontends, a single CLI/TUI ownership entry under the profile's `runtime/active_sessions.json`
   must match the foreground process and kernel creation time. The exact session must
   also exist in that profile's `state.db`. Hosted, detached or ambiguous sessions may not qualify.
 - **AGY / AGYAPI**: launch as `FT_AGY_MODE=agy agy` or `FT_AGY_MODE=agyapi agyapi`;

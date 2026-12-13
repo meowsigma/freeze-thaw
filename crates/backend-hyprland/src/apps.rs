@@ -124,6 +124,58 @@ pub(crate) fn proc_key(pid: u32) -> String {
     let boot = text(Path::new("/proc/sys/kernel/random/boot_id"));
     format!("{}:{pid}:{start}", boot.trim())
 }
+impl Hyprland {
+    /// Inspect terminals only, without opening browser stores or writing a snapshot.
+    pub fn check_agents(&self, scope: &[i32]) -> Result<Vec<Window>> {
+        let mut wins: Vec<_> = self
+            .windows()?
+            .into_iter()
+            .filter(|w| {
+                w.class == "foot"
+                    && tracked(w)
+                    && (scope.is_empty() || scope.contains(&w.workspace))
+            })
+            .collect();
+        for w in &mut wins {
+            agents::capture(w);
+        }
+        retry_agents(&mut wins);
+        Ok(wins)
+    }
+}
+fn retry_agents(wins: &mut [Window]) {
+    // Use a shared delay, not a per-window timeout, while a first message or lease lands.
+    for delay in [100, 250] {
+        let mut pending = wins
+            .iter_mut()
+            .filter(|w| {
+                w.class == "foot"
+                    && (w.extra.contains_key("foreground_unknown")
+                        || w.extra
+                            .get("agent_slot")
+                            .is_some_and(|s| s["confidence"] != "verified"))
+            })
+            .peekable();
+        if pending.peek().is_none() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(delay));
+        for w in pending {
+            if let Some(key) = w.extra.get("proc_identity").and_then(Value::as_str)
+                && valid_proc_key(w.pid).as_deref() == Some(key)
+            {
+                let mut fresh = w.clone();
+                agents::capture(&mut fresh);
+                if fresh.extra.get("proc_identity") == w.extra.get("proc_identity")
+                    && (!w.extra.contains_key("agent_slot")
+                        || fresh.extra.contains_key("agent_slot"))
+                {
+                    *w = fresh;
+                }
+            }
+        }
+    }
+}
 pub(crate) fn capture(h: &Hyprland, _state: &Path, scope: &[i32]) -> Result<Vec<Window>> {
     let monitors = h.monitors()?;
     let mut wins: Vec<_> = h
@@ -146,6 +198,7 @@ pub(crate) fn capture(h: &Hyprland, _state: &Path, scope: &[i32]) -> Result<Vec<
         }
         agents::capture(w);
     }
+    retry_agents(&mut wins);
     browsers::capture_browser_tabs(&mut wins);
     Ok(wins)
 }

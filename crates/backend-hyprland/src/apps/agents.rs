@@ -245,15 +245,20 @@ fn foreground(root: u32) -> Option<Vec<Process>> {
     let mut queue = vec![terminal.clone()];
     let mut active = vec![];
     let mut tty = None;
-    let mut budget = 256usize;
+    // Worker threads are not child processes. Bound both independently so
+    // a busy agent cannot exhaust the process allowance with idle threads.
+    let mut tasks_left = 4096usize;
+    let mut children_left = 512usize;
     while let Some(parent) = queue.pop() {
         for task in fs::read_dir(proc(parent.pid, "task")).ok()? {
-            budget = budget.checked_sub(1)?;
-            for child in fs::read_to_string(task.ok()?.path().join("children"))
-                .ok()?
-                .split_whitespace()
-            {
-                budget = budget.checked_sub(1)?;
+            tasks_left = tasks_left.checked_sub(1)?;
+            let children = match fs::read_to_string(task.ok()?.path().join("children")) {
+                Ok(s) => s,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => return None,
+            };
+            for child in children.split_whitespace() {
+                children_left = children_left.checked_sub(1)?;
                 let Some(p) = process(child.parse().ok()?) else {
                     continue;
                 };
@@ -276,6 +281,7 @@ fn foreground(root: u32) -> Option<Vec<Process>> {
             return None;
         }
     }
+    active.sort_by_key(|p| p.pid);
     (process(root)? == terminal).then_some(active)
 }
 fn identify(name: &str, args: &[String]) -> Option<Agent> {
@@ -450,6 +456,33 @@ fn unique_lease(entries: &[Lease], active: &[Process], clock: &ProcessClock) -> 
     let id = &matches.next()?.session_id;
     (matches.next().is_none() && token(id)).then(|| id.clone())
 }
+// The Node TUI switches conversations without changing its launch arguments.
+// Use only its process-specific current-session publication, never --resume.
+fn tui_file_id(path: &Path) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Current {
+        session_id: String,
+    }
+    let name = path.file_name()?.to_str()?;
+    if !path.is_absolute()
+        || !name.starts_with("hermes-tui-active-session-")
+        || !name.ends_with(".json")
+    {
+        return None;
+    }
+    let f = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    let m = f.metadata().ok()?;
+    if m.uid() != uid() || !m.is_file() || m.mode() & 0o077 != 0 || m.nlink() != 1 || m.len() > 4096
+    {
+        return None;
+    }
+    let current: Current = serde_json::from_reader(f.take(4097)).ok()?;
+    token(&current.session_id).then_some(current.session_id)
+}
 fn hermes_lease(active: &[Process]) -> Option<Session> {
     let base = home().join(".hermes");
     let mut stores = std::collections::BTreeSet::new();
@@ -471,6 +504,45 @@ fn hermes_lease(active: &[Process]) -> Option<Session> {
     } else {
         store.file_name()?.to_str()?.to_owned()
     };
+    let mut publishers = active
+        .iter()
+        .filter(|p| {
+            active
+                .iter()
+                .any(|parent| parent.pid == p.parent && comm(parent.pid) == "hermes")
+                && matches!(comm(p.pid).as_str(), "node" | "node-MainThread")
+        })
+        .filter_map(|p| {
+            environment_field(p.pid, "HERMES_TUI_ACTIVE_SESSION_FILE=")
+                .map(|path| (p, PathBuf::from(path)))
+        });
+    if let Some((p, path)) = publishers.next() {
+        if publishers.next().is_some()
+            || environment_field(p.pid, "HERMES_HOME=")
+                .map(PathBuf::from)
+                .as_ref()
+                != Some(&store)
+        {
+            return None;
+        }
+        let parent = path.parent()?;
+        if parent != store.join("cache/scratch")
+            && parent != base.join("cache/scratch")
+            && environment_field(p.pid, "TMPDIR=")
+                .map(PathBuf::from)
+                .as_deref()
+                != Some(parent)
+        {
+            return None;
+        }
+        return Some(Session {
+            agent: Agent::Hermes,
+            id: tui_file_id(&path)?,
+            store,
+            profile: Some(profile),
+            file: None,
+        });
+    }
     let file = fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -710,6 +782,14 @@ fn observe(w: &mut Window) -> Option<()> {
     Some(())
 }
 pub(super) fn capture(w: &mut Window) {
+    for key in [
+        "agent_slot",
+        "agent_failed",
+        "foreground_unknown",
+        "proc_identity",
+    ] {
+        w.extra.remove(key);
+    }
     w.shell_cmd = None;
     w.cwd = Some(home().display().to_string());
     if let Some(key) = valid_proc_key(w.pid) {
@@ -865,6 +945,34 @@ mod tests {
             identify("bash", &["bash".into(), "-c".into(), "maki".into()]),
             None
         );
+    }
+    #[test]
+    fn tui_follows_switches_and_rejects_unsafe_receipts() {
+        use std::os::unix::fs::{OpenOptionsExt, symlink};
+        let root = env::temp_dir().join(format!("ft-tui-test-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let file = root.join("hermes-tui-active-session-test.json");
+        fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&file)
+            .unwrap();
+        for id in ["local-first", "local-second"] {
+            fs::write(&file, json!({"session_id":id}).to_string()).unwrap();
+            assert_eq!(tui_file_id(&file).as_deref(), Some(id));
+        }
+        let link = root.join("hermes-tui-active-session-link.json");
+        symlink(&file, &link).unwrap();
+        assert!(tui_file_id(&link).is_none());
+        fs::write(&file, r#"{"session_id":"bad;id"}"#).unwrap();
+        assert!(tui_file_id(&file).is_none());
+        fs::write(&file, r#"{"session_id":"local-valid"}"#).unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(tui_file_id(&file).is_none());
+        fs::remove_file(link).unwrap();
+        fs::remove_file(file).unwrap();
+        fs::remove_dir(root).unwrap();
     }
     #[test]
     fn legacy_requires_exact_commands_and_wrapper_opt_in() {
