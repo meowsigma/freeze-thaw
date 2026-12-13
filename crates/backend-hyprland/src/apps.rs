@@ -55,6 +55,9 @@ pub(crate) fn normalize_argv(args: Vec<String>) -> Vec<String> {
 }
 mod agents;
 #[allow(dead_code)]
+pub(crate) fn identify_agent(w: &mut Window) {
+    agents::capture(w);
+}
 pub(crate) fn agent_outcome(saved: &Window, live: &Window) -> Option<String> {
     agents::check(saved, live)
 }

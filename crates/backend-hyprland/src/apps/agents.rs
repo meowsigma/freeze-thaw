@@ -262,6 +262,9 @@ fn identify(name: &str, args: &[String]) -> Option<Agent> {
     Agent::named(app).or_else(|| Agent::named(name))
 }
 fn mode(pid: u32, key: &str) -> Option<String> {
+    environment_field(pid, key).filter(|v| token(v))
+}
+fn environment_field(pid: u32, key: &str) -> Option<String> {
     let mut bytes = Vec::new();
     fs::File::open(proc(pid, "environ"))
         .ok()?
@@ -275,7 +278,7 @@ fn mode(pid: u32, key: &str) -> Option<String> {
         .split(|b| *b == 0)
         .filter_map(|v| v.strip_prefix(key.as_bytes()));
     let value = std::str::from_utf8(values.next()?).ok()?;
-    (values.next().is_none() && token(value)).then(|| value.to_owned())
+    values.next().is_none().then(|| value.to_owned())
 }
 fn presence(pid: u32, agent: Agent) -> Option<Session> {
     let store = home().join(".gemini/antigravity-cli");
@@ -332,6 +335,73 @@ fn receipt(key: &str, agent: Agent) -> Option<Session> {
     (s.agent == agent).then_some(s)
 }
 
+// Read only session ownership fields, never copy the registry or its lease secrets.
+#[derive(Deserialize)]
+struct Registry {
+    entries: Vec<Lease>,
+}
+#[derive(Deserialize)]
+struct Lease {
+    pid: u32,
+    process_start_time: Option<f64>,
+    session_id: String,
+    surface: String,
+}
+fn unique_lease(entries: &[Lease], active: &[Process], clock: &ProcessClock) -> Option<String> {
+    let mut matches = entries.iter().filter(|e| {
+        matches!(e.surface.as_str(), "tui" | "cli")
+            && active.iter().any(|p| {
+                p.pid == e.pid
+                    && e.process_start_time.is_some_and(|t| {
+                        (t - (clock.boot as f64 + p.start as f64 / clock.ticks_per_second as f64))
+                            .abs()
+                            < 0.001
+                    })
+            })
+    });
+    let id = &matches.next()?.session_id;
+    (matches.next().is_none() && token(id)).then(|| id.clone())
+}
+fn hermes_lease(active: &[Process]) -> Option<Session> {
+    let base = home().join(".hermes");
+    let mut stores = std::collections::BTreeSet::new();
+    for p in active {
+        if let Some(dir) = environment_field(p.pid, "HERMES_HOME=") {
+            let dir = PathBuf::from(dir);
+            if dir != base && dir.parent() != Some(base.join("profiles").as_path()) {
+                return None;
+            }
+            stores.insert(dir);
+        }
+    }
+    if stores.len() > 1 {
+        return None;
+    }
+    let store = stores.pop_first().unwrap_or_else(|| base.clone());
+    let profile = if store == base {
+        "default".to_owned()
+    } else {
+        store.file_name()?.to_str()?.to_owned()
+    };
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(store.join("runtime/active_sessions.json"))
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    if meta.uid() != uid() || !meta.is_file() || meta.mode() & 0o007 != 0 || meta.len() > 1048576 {
+        return None;
+    }
+    let registry: Registry = serde_json::from_reader(file.take(1048577)).ok()?;
+    let id = unique_lease(&registry.entries, active, &ProcessClock::load()?)?;
+    Some(Session {
+        agent: Agent::Hermes,
+        id,
+        store,
+        profile: Some(profile),
+        file: None,
+    })
+}
 fn observe(w: &mut Window) -> Option<()> {
     let terminal = valid_proc_key(w.pid)?;
     let active = foreground(w.pid)?;
@@ -342,6 +412,25 @@ fn observe(w: &mut Window) -> Option<()> {
         && let Some(path) = path.to_str()
     {
         w.cwd = Some(path.into());
+    }
+    if let Some(session) = hermes_lease(&active).filter(Session::durable)
+        && hermes_lease(&active).as_ref() == Some(&session)
+        && foreground(w.pid)? == active
+        && valid_proc_key(w.pid)? == terminal
+    {
+        let p = active.first()?;
+        w.shell_cmd = Some(format!("{PREFIX}{}", serde_json::to_string(&session).ok()?));
+        let slot = Slot {
+            terminal,
+            process: valid_proc_key(p.pid)?,
+            tty: p.tty,
+            cwd: PathBuf::from(w.cwd.as_deref().unwrap_or_default()),
+            agent: Agent::Hermes,
+            session: Some(session),
+            confidence: "verified".into(),
+        };
+        w.extra.insert("agent_slot".into(), json!(slot));
+        return Some(());
     }
     let mut agents = active
         .iter()
@@ -486,6 +575,33 @@ mod tests {
             profile: None,
             file: None,
         }
+    }
+    #[test]
+    fn lease_is_unique_and_resists_pid_reuse() {
+        let active = [Process {
+            pid: 7,
+            parent: 1,
+            group: 7,
+            tty: 2,
+            foreground: 7,
+            start: 125,
+        }];
+        let clock = ProcessClock {
+            boot: 100,
+            ticks_per_second: 100,
+        };
+        let lease = |time| Lease {
+            pid: 7,
+            process_start_time: Some(time),
+            session_id: "saved-7".into(),
+            surface: "tui".into(),
+        };
+        assert_eq!(
+            unique_lease(&[lease(101.25)], &active, &clock).as_deref(),
+            Some("saved-7")
+        );
+        assert!(unique_lease(&[lease(101.0)], &active, &clock).is_none());
+        assert!(unique_lease(&[lease(101.25), lease(101.25)], &active, &clock).is_none());
     }
     #[test]
     fn stat_uses_foreground_group_not_parent() {

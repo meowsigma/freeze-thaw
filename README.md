@@ -116,6 +116,11 @@ State lives in `$XDG_STATE_HOME/window-layout` or `~/.local/state/window-layout`
 - Browser launches are staged on the lowest-numbered empty normal workspace not being restored. Strays positively identified as belonging to a launch are sent there without following them or forcing them to float. Set `WL_STRAY_WS` to choose an empty workspace explicitly; invalid, occupied, or targeted overrides fail closed. The detection window is bounded, so very late windows or windows without reliable process provenance may remain outside this guarantee.
 - `foot` can restore captured argv or look up `agy` and Hermes sessions. Foot server/child layouts and session discovery on alternate profiles are best effort. Fullscreen modes, groups, special workspaces, app internals, and unsaved application data are not captured.
 
+See [Linux agent integrations](examples/agents/README.md) before upgrading.
+Legacy terminal snapshots cannot prove which conversation a title or bare command
+represented. Without a verified session they reopen **directory only**. In
+particular, stock Maki lacks a publisher and AGY needs an explicit mode marker.
+
 ### Hyprland: limit capture and restore (0.2.0 candidate)
 
 `freeze-thaw scope 1,2,3` sets a persistent workspace selection for manual saves,

@@ -179,7 +179,25 @@ pub fn pair(saved: &[Window], live: &[Window]) -> Vec<Option<usize>> {
                     continue;
                 }
             }
-            if a.class == "foot" && !(pid || same_title(a, b)) {
+            if a.class == "foot" && a.extra.contains_key("agent_slot") {
+                let identity = pid
+                    && address
+                    && a.extra
+                        .get("proc_identity")
+                        .is_some_and(|v| v.is_string() && b.extra.get("proc_identity") == Some(v));
+                let session = a.extra["agent_slot"]
+                    .get("session")
+                    .filter(|v| v.is_object());
+                let same_session = session.is_some_and(|v| {
+                    b.extra
+                        .get("agent_slot")
+                        .and_then(|slot| slot.get("session"))
+                        == Some(v)
+                });
+                if !identity && !same_session {
+                    continue;
+                }
+            } else if a.class == "foot" && !(pid || same_title(a, b)) {
                 continue;
             }
             let title = a.title == b.title;

@@ -149,7 +149,7 @@ impl Hyprland {
         for (n, session) in sessions {
             if launches.contains_key(&n) && session["found"] == false {
                 out.diagnostics.push(format!(
-                    "saved#{n}: {} session {} not found; attempting saved command",
+                    "saved#{n}: {} session {} not found; directory only",
                     session["agent"], session["id"]
                 ));
             }
@@ -319,7 +319,27 @@ impl Hyprland {
                 out.layout.insert(*ws, layout(&diff, missing, false));
             }
         }
-        let mut final_windows = self.windows()?;
+        // A mapped Foot surface predates its child TUI. Share a single deadline
+        // across all launches rather than waiting per terminal.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        let mut final_windows = loop {
+            let windows = self.windows()?;
+            let waiting = state.iter().any(|(&i, &status)| {
+                status == "reopened"
+                    && saved[i].extra.contains_key("agent_slot")
+                    && out
+                        .addresses
+                        .get(&i)
+                        .and_then(|addr| windows.iter().find(|c| c.address == *addr))
+                        .is_some_and(|c| {
+                            apps::agent_outcome(&saved[i], c).as_deref() == Some("unverified")
+                        })
+            });
+            if !waiting || std::time::Instant::now() >= deadline {
+                break windows;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(400));
+        };
         if saved.iter().any(|w| w.extra.contains_key("tabs")) {
             browsers::add_identities(&mut final_windows);
             browsers::capture_browser_tabs(&mut final_windows);

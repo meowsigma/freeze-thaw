@@ -127,6 +127,11 @@ pub(crate) fn matching_inputs(
     const INSTANCE: &str = "hyprland_instance";
     add_saved_identities(saved);
     add_identities(live);
+    if saved.iter().any(|w| w.extra.contains_key("agent_slot")) {
+        for w in live.iter_mut().filter(|w| w.class == "foot") {
+            crate::apps::identify_agent(w);
+        }
+    }
     if saved.iter().any(|w| w.extra.contains_key("tabs")) {
         capture_browser_tabs(live);
     }
