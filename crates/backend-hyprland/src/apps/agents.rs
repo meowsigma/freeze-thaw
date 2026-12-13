@@ -95,13 +95,19 @@ impl Session {
                     && uuid(&self.id)
                     && self.store == home().join(".gemini/antigravity-cli")
             }
-            Agent::Maki | Agent::Pi => {
-                self.store
-                    == if self.agent == Agent::Pi {
-                        home().join(".pi/agent/sessions")
-                    } else {
-                        maki_store()
-                    }
+            Agent::Maki => {
+                uuid(&self.id)
+                    && self.store == maki_store()
+                    && self.file.as_ref()
+                        == Some(
+                            &self
+                                .store
+                                .join("sessions")
+                                .join(format!("{}.jsonl", self.id)),
+                        )
+            }
+            Agent::Pi => {
+                self.store == home().join(".pi/agent/sessions")
                     && self.file.as_ref().is_some_and(|p| {
                         p.starts_with(&self.store)
                             && !p
@@ -135,6 +141,7 @@ impl Session {
                 .store
                 .join(format!("conversations/{}.db", self.id))
                 .is_file(),
+            Agent::Maki => self.file.as_ref().is_some_and(|p| maki_header(p, &self.id)),
             _ => self
                 .file
                 .as_ref()
@@ -279,6 +286,69 @@ fn environment_field(pid: u32, key: &str) -> Option<String> {
         .filter_map(|v| v.strip_prefix(key.as_bytes()));
     let value = std::str::from_utf8(values.next()?).ok()?;
     values.next().is_none().then(|| value.to_owned())
+}
+// Stock Maki holds sessions/locks/<uuid> and persists sessions/<uuid>.jsonl.
+// Require a unique write lock AND an independently matching durable header.
+fn maki_header(path: &Path, id: &str) -> bool {
+    use std::io::{BufRead, BufReader};
+    let Ok(f) = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    else {
+        return false;
+    };
+    if !f.metadata().is_ok_and(|m| m.uid() == uid() && m.is_file())
+        || !path.canonicalize().is_ok_and(|p| p == path)
+    {
+        return false;
+    }
+    let mut line = Vec::new();
+    if BufReader::new(f.take(16384))
+        .read_until(b'\n', &mut line)
+        .is_err()
+        || !line.ends_with(b"\n")
+    {
+        return false;
+    }
+    serde_json::from_slice::<Value>(&line)
+        .is_ok_and(|v| v["t"] == "header" && v["id"] == id && v["v"].is_u64())
+}
+fn maki_session(pid: u32) -> Option<Session> {
+    let store = maki_store();
+    let dir = store.join("sessions");
+    let locks = dir.join("locks");
+    let mut id = None;
+    for (i, entry) in fs::read_dir(proc(pid, "fd")).ok()?.enumerate() {
+        if i >= 1024 {
+            return None;
+        }
+        let entry = entry.ok()?;
+        let path = fs::read_link(entry.path()).ok()?;
+        if path.parent() != Some(locks.as_path()) {
+            continue;
+        }
+        let name = path.file_name()?.to_str()?;
+        let info = text(&proc(pid, "fdinfo").join(entry.file_name()));
+        if !uuid(name)
+            || id.is_some()
+            || !info
+                .lines()
+                .any(|l| l.starts_with("lock:") && l.split_whitespace().any(|s| s == "WRITE"))
+        {
+            return None;
+        }
+        id = Some(name.to_owned());
+    }
+    let id = id?;
+    let file = dir.join(format!("{id}.jsonl"));
+    Some(Session {
+        agent: Agent::Maki,
+        id,
+        store,
+        profile: None,
+        file: Some(file),
+    })
 }
 fn presence(pid: u32, agent: Agent) -> Option<Session> {
     let store = home().join(".gemini/antigravity-cli");
@@ -466,6 +536,7 @@ fn observe(w: &mut Window) -> Option<()> {
             }
             _ => None,
         },
+        Agent::Maki => maki_session(p.pid),
         _ => receipt(&process, agent),
     }
     .filter(Session::durable);
@@ -474,6 +545,7 @@ fn observe(w: &mut Window) -> Option<()> {
     if session.is_some() {
         let current = match agent {
             Agent::Agy | Agent::AgyApi => presence(p.pid, agent),
+            Agent::Maki => maki_session(p.pid),
             _ => receipt(&process, agent),
         };
         if current != session {
@@ -580,6 +652,23 @@ mod tests {
             profile: None,
             file: None,
         }
+    }
+    #[test]
+    fn maki_checks_header_without_replaying_messages() {
+        let root = env::temp_dir().join(format!("ft-header-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let path = root.canonicalize().unwrap().join("session.jsonl");
+        let id = agy().id;
+        fs::write(
+            &path,
+            format!("{}\nnot a header\n", json!({"t":"header","id":id,"v":2})),
+        )
+        .unwrap();
+        assert!(maki_header(&path, &id));
+        assert!(!maki_header(&path, "wrong"));
+        fs::write(&path, "{bad header").unwrap();
+        assert!(!maki_header(&path, &id));
+        fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn lease_is_unique_and_resists_pid_reuse() {
@@ -696,7 +785,8 @@ mod tests {
         s.store = maki_store();
         s.file = Some(maki_store().join("../escape"));
         assert!(s.command().is_none());
-        s.file = Some(maki_store().join("sessions/s1"));
+        s.id = agy().id;
+        s.file = Some(maki_store().join(format!("sessions/{}.jsonl", s.id)));
         assert!(s.command().is_some());
         s.agent = Agent::Pi;
         s.store = home().join(".pi/agent/sessions");

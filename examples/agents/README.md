@@ -15,15 +15,16 @@ Look at `verification` in `last-thaw.json`, not just the count of reopened windo
 - **Pi**: load `freeze-thaw.ts` as a trusted Pi extension (for example, in
   `~/.pi/agent/extensions/`). The first message must be persisted. Only regular
   session files in the default store qualify. Session change and shutdown clear the old receipt.
-- **Maki**: no automatic publisher is included for stock Maki. An integration must
-  publish the exact persisted ID and file, and its CLI must support `maki --resume ID`.
-  A bare `maki` from an old snapshot is not a recoverable conversation identifier.
+- **Maki**: checks for exactly one write lock held by the foreground Maki process
+  under `sessions/locks/UUID`, and a matching `sessions/UUID.jsonl` header in the
+  same XDG state store. Multiple claims, missing headers and legacy layouts are
+  not guessed. A bare command in an older snapshot cannot identify the session.
+  See [Maki storage](https://github.com/tontinton/maki/blob/main/maki-storage/src/sessions.rs).
 
 Receipt protocol for app developers: atomically rename a private 0600 JSON file to
 `$XDG_RUNTIME_DIR/freeze-thaw/BOOT:PID:TICKS.json` (directory 0700). Use the current
 agent's Linux boot ID, PID and `/proc/self/stat` field 22. Clear it before changing
 sessions and on shutdown. Publish only after successful attachment and persistence.
-For Maki the fields are `agent` (`maki`), `id`, `store` (absolute XDG state directory
-plus `/maki`) and `file` (absolute canonical path under that store). A publisher is
+For Pi, see the included extension for the fields and paths. A publisher is
 trusted to supply the correct ID; never synthesize it from the newest file, command line,
 or terminal title. The session marker in a freeze is data, not executable shell text.

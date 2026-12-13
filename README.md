@@ -119,7 +119,7 @@ State lives in `$XDG_STATE_HOME/window-layout` or `~/.local/state/window-layout`
 See [Linux agent integrations](examples/agents/README.md) before upgrading.
 Legacy terminal snapshots cannot prove which conversation a title or bare command
 represented. Without a verified session they reopen **directory only**. In
-particular, stock Maki lacks a publisher and AGY needs an explicit mode marker.
+particular, Maki requires one held session lock and a matching persisted header; AGY needs an explicit mode marker.
 
 ### Hyprland: limit capture and restore (0.2.0 candidate)
 

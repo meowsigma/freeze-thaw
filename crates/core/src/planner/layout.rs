@@ -131,6 +131,10 @@ fn visit(
             if nl + nr > 1 && (nl == 0 || nr == 0) {
                 continue;
             }
+            // Once a collapsed subtree has one retained anchor, its live bounds
+            // were checked above. Below this seam only future (split) bounds apply.
+            let vacant = BTreeMap::new();
+            let live = if nl + nr == 1 { &vacant } else { live };
             let previous = plan.clone();
             if visit(left, fresh, plan, live, budget).is_none()
                 || visit(right, fresh, plan, live, budget).is_none()
@@ -288,6 +292,9 @@ mod tests {
         let plan = reconstruct_for(&rows, &BTreeSet::from([1, 3]), &live).unwrap();
         assert_eq!(plan.initial, live);
         assert_eq!(plan.seams.len(), 2);
+        let mut incompatible = live;
+        incompatible.get_mut(&0).unwrap().size[0] -= 1;
+        assert!(reconstruct_for(&rows, &BTreeSet::from([1, 3]), &incompatible).is_none());
     }
     #[test]
     fn warm_reverse_split_and_invalid_geometry() {
