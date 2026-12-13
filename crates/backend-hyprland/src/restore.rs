@@ -8,7 +8,10 @@ use anyhow::{Context, Result};
 use freeze_thaw_core::{
     backend::{Backend, Placement},
     model::{Monitor, Snapshot, Window, launchable},
-    planner::{self, Dock, Retry, SplitRepair},
+    planner::{
+        self,
+        layout::{Rect, reconstruct},
+    },
     status::label,
 };
 use serde_json::{Value, json};
@@ -50,6 +53,12 @@ struct Work {
     launch: Vec<usize>,
 }
 
+struct Check {
+    ws: i32,
+    known: BTreeMap<usize, String>,
+    fresh: BTreeSet<usize>,
+    missing: usize,
+}
 struct Run {
     stage: i32,
     owned: Launches,
@@ -252,6 +261,36 @@ impl Hyprland {
                     out.quarantine.push(binding);
                 }
             }
+            for Check {
+                ws,
+                known,
+                fresh,
+                mut missing,
+            } in result?
+            {
+                out.addresses.extend(known.clone());
+                let mut current = self.settle(ws)?;
+                name_outputs(&mut current, &self.monitors()?);
+                let desired: Vec<_> = known
+                    .iter()
+                    .map(|(i, a)| (a.as_str(), &saved[*i]))
+                    .collect();
+                for i in fresh {
+                    if !current
+                        .iter()
+                        .any(|w| w.address == known[&i] && w.workspace == ws)
+                    {
+                        state.insert(i, "failed");
+                        missing += 1;
+                    }
+                }
+                let diff = planner::verify_layout(ws, &desired, &current);
+                if !diff.different.is_empty() || diff.extra_tiled > 0 || missing > 0 {
+                    out.diagnostics.push(format!("ws{ws} settled layout off: {} differing, {} extra tiled, {missing} missing",diff.different.len(),diff.extra_tiled));
+                }
+                out.off += diff.different.len();
+                out.layout.insert(ws, layout(&diff, missing, false));
+            }
             let mut counts = BTreeMap::<_, usize>::new();
             for ws in run.parked.values() {
                 *counts.entry(*ws).or_default() += 1;
@@ -261,6 +300,8 @@ impl Hyprland {
                 .map(|(ws, count)| json!({"workspace":ws,"count":count}))
                 .collect();
         } else {
+            let mut existing = existing;
+            name_outputs(&mut existing, &monitors);
             for (ws, w) in &work {
                 let desired: Vec<_> = w
                     .known
@@ -271,7 +312,9 @@ impl Hyprland {
                 out.off += diff.different.len();
                 let missing = state
                     .iter()
-                    .filter(|(i, s)| saved[**i].workspace == *ws && **s == "failed")
+                    .filter(|(i, s)| {
+                        saved[**i].workspace == *ws && matches!(**s, "failed" | "elsewhere")
+                    })
                     .count();
                 out.layout.insert(*ws, layout(&diff, missing, false));
             }
@@ -291,7 +334,9 @@ impl Hyprland {
             {
                 s = "failed";
             }
-            let verification = live.and_then(|c| browsers::outcome(&saved[i], c));
+            let verification = live.and_then(|c| {
+                apps::agent_outcome(&saved[i], c).or_else(|| browsers::outcome(&saved[i], c))
+            });
             if let Some(value) = verification.as_deref().filter(|v| *v != "verified") {
                 out.diagnostics.push(format!("saved#{i}: {value}"));
             }
@@ -346,7 +391,7 @@ impl Hyprland {
         run: &mut Run,
         launches: &BTreeMap<usize, Launch>,
         cold_ws: &BTreeSet<i32>,
-    ) -> Result<()> {
+    ) -> Result<Vec<Check>> {
         let mut verify = vec![];
         for (ws, mut w) in work {
             let first = w
@@ -371,7 +416,9 @@ impl Hyprland {
             let mut missing = state
                 .iter()
                 .filter(|(i, s)| {
-                    saved[**i].workspace == ws && **s == "failed" && !launches.contains_key(i)
+                    saved[**i].workspace == ws
+                        && matches!(**s, "failed" | "elsewhere")
+                        && !launches.contains_key(i)
                 })
                 .count();
             for i in w.launch {
@@ -419,7 +466,12 @@ impl Hyprland {
             }
             self.park(run, &mut out.diagnostics)?;
             if fresh.is_empty() {
-                verify.push((ws, w.known, fresh, mon, cold, missing));
+                verify.push(Check {
+                    ws,
+                    known: w.known,
+                    fresh,
+                    missing,
+                });
                 continue;
             }
             self.scope(ws, mon, false)?;
@@ -436,192 +488,26 @@ impl Hyprland {
                 }
             }
             if fresh.iter().any(|&i| !saved[i].floating) {
-                let current = self.windows()?;
-                let no_extras = current
-                    .iter()
-                    .filter(|c| c.workspace == ws && !c.floating)
-                    .all(|c| w.known.values().any(|a| a == &c.address));
                 let tiled: Vec<_> = w
                     .known
                     .keys()
                     .filter(|&&i| !saved[i].floating)
                     .map(|&i| (i, &saved[i]))
                     .collect();
-                if cold && no_extras {
-                    self.rebuild(ws, &w.known, &tiled)?;
-                } else {
-                    let mut inserted: Vec<_> = tiled
-                        .iter()
-                        .copied()
-                        .filter(|(i, _)| {
-                            !fresh.contains(i)
-                                && current
-                                    .iter()
-                                    .any(|c| c.address == w.known[i] && !c.floating)
-                        })
-                        .collect();
-                    for &(i, e) in &tiled {
-                        if !fresh.contains(&i) {
-                            continue;
-                        }
-                        inserted.push((i, e));
-                        inserted.sort_by_key(|(i, _)| *i);
-                        if no_extras && let Some(docks) = planner::repair_branch(i, &inserted) {
-                            for action in &docks {
-                                if let Dock::Split(new, _, _) = action
-                                    && *new != i
-                                {
-                                    self.place(&w.known[new], Placement::Float(true))?;
-                                }
-                            }
-                            for action in docks {
-                                if let Dock::Split(new, anchor, direction) = action {
-                                    self.place(
-                                        &w.known[&new],
-                                        Placement::Dock {
-                                            beside: &w.known[&anchor],
-                                            direction,
-                                        },
-                                    )?;
-                                }
-                            }
-                        } else if let Some((j, direction, lift)) = planner::insertion(i, &inserted)
-                        {
-                            self.place(
-                                &w.known[&i],
-                                Placement::Dock {
-                                    beside: &w.known[&j],
-                                    direction,
-                                },
-                            )?;
-                            if lift && no_extras {
-                                self.settle(ws)?;
-                                self.focus(&w.known[&i])?;
-                                self.lua(r#"hl.dsp.layout("movetoroot")"#)?;
-                            }
-                        } else {
-                            self.place(&w.known[&i], Placement::Float(false))?;
-                        }
-                        if no_extras {
-                            self.fix_tree(ws, &w.known, &inserted)?;
-                        }
-                    }
-                    if no_extras && self.fix_tree(ws, &w.known, &inserted)? {
-                        self.fit(ws, &w.known, &inserted)?;
-                    }
+                if let Err(err) = self.restore_splits(ws, &w.known, &tiled, &fresh) {
+                    out.diagnostics
+                        .push(format!("ws{ws} stopped split reconstruction: {err:#}"));
                 }
             }
-            verify.push((ws, w.known, fresh, mon, cold, missing));
+            verify.push(Check {
+                ws,
+                known: w.known,
+                fresh,
+                missing,
+            });
         }
         self.park(run, &mut out.diagnostics)?;
-        for (ws, known, fresh, mon, cold, mut missing) in verify {
-            out.addresses.extend(known.clone());
-            let mut current = self.settle(ws)?;
-            let misplaced: Vec<_> = fresh
-                .iter()
-                .filter(|i| {
-                    current
-                        .iter()
-                        .any(|c| c.address == known[i] && c.workspace != ws)
-                })
-                .copied()
-                .collect();
-            for i in &misplaced {
-                let address = &known[i];
-                if let Err(e) = self
-                    .place(address, Placement::Float(true))
-                    .and_then(|()| self.place(address, Placement::Workspace(ws)))
-                {
-                    out.diagnostics
-                        .push(format!("ws{ws} placement retry: {e:#}"));
-                }
-            }
-            if !misplaced.is_empty() {
-                current = self.settle(ws)?;
-            }
-            let desired: Vec<_> = known
-                .iter()
-                .map(|(i, a)| (a.as_str(), &saved[*i]))
-                .collect();
-            let retry = planner::verify_layout(ws, &desired, &current).retry(
-                !fresh.is_empty(),
-                cold,
-                false,
-            );
-            let retried = retry != Retry::None || !misplaced.is_empty();
-            if retry != Retry::None {
-                self.scope(ws, mon, false)?;
-                out.diagnostics
-                    .push(format!("ws{ws} geometry mismatch: retrying once"));
-                let tiled: Vec<_> = known
-                    .iter()
-                    .filter(|(i, _)| !saved[**i].floating)
-                    .filter(|(_, a)| {
-                        current
-                            .iter()
-                            .any(|c| c.address == **a && c.workspace == ws)
-                    })
-                    .map(|(i, _)| (*i, &saved[*i]))
-                    .collect();
-                if retry == Retry::Rebuild {
-                    self.rebuild(ws, &known, &tiled)?;
-                } else if self.fix_tree(ws, &known, &tiled)? {
-                    self.fit(ws, &known, &tiled)?;
-                } else if self
-                    .windows()?
-                    .iter()
-                    .filter(|w| w.workspace == ws && !w.floating)
-                    .all(|w| known.values().any(|a| *a == w.address))
-                {
-                    // A stuck incremental repair is only safe to rebuild when
-                    // the target has no unrelated tiles.
-                    self.rebuild(ws, &known, &tiled)?;
-                }
-                for &i in &fresh {
-                    let e = &saved[i];
-                    if e.floating
-                        && current
-                            .iter()
-                            .any(|c| c.address == known[&i] && c.workspace == ws)
-                    {
-                        self.place(&known[&i], Placement::Float(true))?;
-                        self.place(
-                            &known[&i],
-                            Placement::Geometry {
-                                at: e.at,
-                                size: e.size,
-                            },
-                        )?;
-                    }
-                }
-                self.park(run, &mut out.diagnostics)?;
-                current = self.settle(ws)?;
-            }
-            for &i in &fresh {
-                if !current
-                    .iter()
-                    .any(|w| w.address == known[&i] && w.workspace == ws)
-                {
-                    state.insert(i, "failed");
-                    missing += 1;
-                    out.diagnostics.push(format!(
-                        "ws{ws} {}: reopened window not mapped on target",
-                        label(&saved[i])
-                    ));
-                }
-            }
-            let diff = planner::verify_layout(ws, &desired, &current);
-            if !diff.different.is_empty() || diff.extra_tiled > 0 || missing > 0 {
-                out.diagnostics.push(format!(
-                    "ws{ws} layout off: {} differing, {} extra tiled, {missing} missing",
-                    diff.different.len(),
-                    diff.extra_tiled
-                ));
-            }
-            out.off += diff.different.len();
-            out.layout.insert(ws, layout(&diff, missing, retried));
-        }
-        Ok(())
+        Ok(verify)
     }
     fn restore_classes(
         &self,
@@ -843,92 +729,118 @@ impl Hyprland {
         }
         Ok(())
     }
-    fn fix_tree(
+    fn restore_splits(
         &self,
         ws: i32,
         known: &BTreeMap<usize, String>,
         tiled: &[(usize, &Window)],
-    ) -> Result<bool> {
-        for _ in 0..10 {
-            let current = self.settle(ws)?;
-            let live: Vec<_> = tiled
-                .iter()
-                .filter_map(|(i, _)| {
-                    current
-                        .iter()
-                        .find(|c| c.workspace == ws && c.address == known[i] && !c.floating)
-                        .map(|w| (*i, w))
-                })
-                .collect();
-            let (i, op) = match planner::split_repair(tiled, &live) {
-                SplitRepair::Exact => return Ok(true),
-                SplitRepair::Stuck => return Ok(false),
-                SplitRepair::Toggle(i) => (i, "togglesplit"),
-                SplitRepair::Swap(i) => (i, "swapsplit"),
-            };
-            self.focus(&known[&i])?;
-            self.lua(&format!(r#"hl.dsp.layout("{op}")"#))?;
-        }
-        Ok(false)
-    }
-    fn rebuild(
-        &self,
-        ws: i32,
-        known: &BTreeMap<usize, String>,
-        tiled: &[(usize, &Window)],
+        fresh: &BTreeSet<usize>,
     ) -> Result<()> {
-        for &(i, _) in tiled {
-            self.place(&known[&i], Placement::Float(true))?;
-        }
-        for action in planner::tile(tiled) {
-            match action {
-                Dock::Root(i) => self.place(&known[&i], Placement::Float(false))?,
-                Dock::Split(i, j, direction) => self.place(
-                    &known[&i],
-                    Placement::Dock {
-                        beside: &known[&j],
-                        direction,
-                    },
-                )?,
-            }
-        }
-        self.fit(ws, known, tiled)
-    }
-    fn fit(
-        &self,
-        ws: i32,
-        known: &BTreeMap<usize, String>,
-        tiled: &[(usize, &Window)],
-    ) -> Result<()> {
-        let mut previous = None;
-        for _ in 0..8 {
-            let current = self.settle(ws)?;
-            let mut diff = vec![];
-            for &(i, e) in tiled {
-                if let Some(c) = current.iter().find(|c| c.address == known[&i])
-                    && c.size != e.size
-                {
-                    diff.push((c, e));
-                }
-            }
-            let error = diff
+        use anyhow::ensure;
+        let plan = reconstruct(tiled, fresh).context("no safe rectangular split tree")?;
+        let mut expected = plan.initial;
+        let mut identities = BTreeMap::new();
+        let mut read = |active: &BTreeMap<usize, Rect>| -> Result<BTreeMap<usize, Rect>> {
+            let live = self.settle(ws)?;
+            let monitors = self.monitors()?;
+            let output = monitors
                 .iter()
-                .flat_map(|(c, e)| c.size.into_iter().zip(e.size))
-                .map(|(a, b)| u64::from(a.abs_diff(b)))
-                .sum::<u64>();
-            if diff.is_empty() || previous.is_some_and(|p| p <= error) {
-                break;
-            }
-            previous = Some(error);
-            // One resize changes neighboring windows too. Re-read before the next resize.
-            for (old, e) in diff {
-                if self
-                    .windows()?
+                .find(|m| m.focused && m.active.id == ws)
+                .context("workspace no longer focused")?;
+            ensure!(
+                live.iter()
+                    .filter(|w| w.workspace == ws && !w.floating)
+                    .count()
+                    == active.len(),
+                "tile membership changed"
+            );
+            let mut rects = BTreeMap::new();
+            for &(i, w) in tiled {
+                let c = live
                     .iter()
-                    .any(|c| c.address == old.address && c.size != e.size)
-                {
-                    self.place(&old.address, Placement::Resize(e.size))?;
+                    .find(|c| c.address == known[&i] && c.workspace == ws)
+                    .context("tile missing or moved")?;
+                ensure!(
+                    c.monitor == output.id
+                        && if w.monitor_name.is_empty() {
+                            w.monitor < 0 || w.monitor == output.id
+                        } else {
+                            w.monitor_name == output.name
+                        },
+                    "output changed"
+                );
+                ensure!(
+                    *identities.entry(i).or_insert(c.pid) == c.pid
+                        && c.floating != active.contains_key(&i),
+                    "tile identity or mode changed"
+                );
+                if !c.floating {
+                    rects.insert(i, Rect::of(c));
                 }
+            }
+            Ok(rects)
+        };
+        if let Some(&root) = expected.keys().find(|i| fresh.contains(i)) {
+            ensure!(expected.len() == 1, "cannot insert independent root");
+            read(&BTreeMap::new())?;
+            self.place(&known[&root], Placement::Float(false))?;
+        }
+        ensure!(read(&expected)? == expected, "collapsed bounds differ");
+        for seam in plan.seams {
+            let (i, j) = (seam.child, seam.anchor);
+            let child = &known[&i];
+            let anchor = &known[&j];
+            ensure!(fresh.contains(&i), "refusing to move retained tile");
+            let parent = expected[&j];
+            self.place(
+                child,
+                Placement::Dock {
+                    beside: anchor,
+                    direction: seam.direction,
+                },
+            )?;
+            expected.insert(i, seam.child_rect);
+            expected.insert(j, seam.anchor_rect);
+            let observed = read(&expected)?;
+            let focus = self.focus_before()?;
+            ensure!(
+                focus.as_ref() == Some(child) || focus.as_ref() == Some(anchor),
+                "focus moved during split"
+            );
+            if observed == expected {
+                continue;
+            }
+            let axis = seam.axis();
+            let mut actual = observed[&i];
+            let other = observed[&j];
+            let available = i64::from(actual.size[axis]) + i64::from(other.size[axis]);
+            // Only the unsplit siblings may change. Request the new side's
+            // absolute span, never a sequence of coupled final-leaf resizes.
+            let mut after = observed;
+            if valid_pair(parent, actual, other, &seam)
+                && after
+                    .iter()
+                    .all(|(k, r)| *k == i || *k == j || expected[k] == *r)
+            {
+                actual.size[axis] = seam.child_span(available).context("invalid split span")?;
+                let resized = self.place(child, Placement::Resize(actual.size));
+                after = read(&expected)?;
+                ensure!(self.focus_before()? == focus, "focus moved during resize");
+                if after == expected {
+                    resized?;
+                }
+            }
+            if after != expected {
+                // Undo just this insertion, preserving all previously verified seams.
+                ensure!(
+                    self.focus_before()? == focus,
+                    "focus moved; rollback skipped"
+                );
+                self.place(child, Placement::Float(true))?;
+                expected.remove(&i);
+                expected.insert(j, parent);
+                ensure!(read(&expected)? == expected, "split rollback diverged");
+                anyhow::bail!("split diverged; restored previous frontier");
             }
         }
         Ok(())
@@ -938,6 +850,34 @@ fn binding(w: &Window) -> Option<Value> {
     Some(
         json!({"address":w.address,"pid":w.pid,"process":apps::valid_proc_key(w.pid)?,"class":w.class}),
     )
+}
+fn valid_pair(parent: Rect, child: Rect, anchor: Rect, seam: &planner::layout::Seam) -> bool {
+    let a = seam.axis();
+    let b = 1 - a;
+    let (l, r) = if seam.child_rect.at[a] < seam.anchor_rect.at[a] {
+        (child, anchor)
+    } else {
+        (anchor, child)
+    };
+    let end = |r: Rect| i64::from(r.at[a]) + i64::from(r.size[a]);
+    [l, r]
+        .iter()
+        .all(|x| x.at[b] == parent.at[b] && x.size[b] == parent.size[b] && x.size[a] > 0)
+        && l.at[a] == parent.at[a]
+        && end(r) == end(parent)
+        && i64::from(r.at[a]) - end(l)
+            == i64::from(parent.size[a])
+                - i64::from(seam.child_rect.size[a])
+                - i64::from(seam.anchor_rect.size[a])
+}
+fn name_outputs(windows: &mut [Window], monitors: &[Monitor]) {
+    for w in windows {
+        w.monitor_name = monitors
+            .iter()
+            .find(|m| m.id == w.monitor)
+            .map(|m| m.name.clone())
+            .unwrap_or_default();
+    }
 }
 fn layout(diff: &planner::LayoutDiff, missing: usize, retried: bool) -> Value {
     json!({"state":if diff.different.is_empty()&&diff.extra_tiled==0&&missing==0 {"exact"} else {"off"},"retried":retried,"different":diff.different.len(),"extra_tiled":diff.extra_tiled,"missing":missing})

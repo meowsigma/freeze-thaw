@@ -1,3 +1,4 @@
+pub mod layout;
 use crate::{
     matching::pair,
     model::{Window, launchable},
@@ -159,6 +160,11 @@ pub fn verify_layout(ws: i32, wanted: &[(&str, &Window)], actual: &[Window]) -> 
         !actual.iter().any(|c| {
             c.address == *addr
                 && c.workspace == ws
+                && (if w.monitor_name.is_empty() {
+                    w.monitor < 0 || c.monitor == w.monitor
+                } else {
+                    c.monitor_name == w.monitor_name
+                })
                 && c.at == w.at
                 && c.size == w.size
                 && c.floating == w.floating

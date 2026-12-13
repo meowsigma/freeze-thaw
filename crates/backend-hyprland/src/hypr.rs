@@ -201,17 +201,26 @@ impl Hyprland {
             let mut stamp: Vec<_> = windows
                 .iter()
                 .filter(|w| w.workspace == ws)
-                .map(|w| (&w.address, w.at, w.size, w.floating))
+                .map(|w| {
+                    (
+                        w.address.clone(),
+                        w.at,
+                        w.size,
+                        w.floating,
+                        w.monitor,
+                        w.pid,
+                    )
+                })
                 .collect();
             stamp.sort_unstable();
-            let stamp: Vec<_> = stamp
-                .into_iter()
-                .map(|(a, x, y, z)| (a.clone(), x, y, z))
-                .collect();
             stable = if previous == stamp { stable + 1 } else { 0 };
-            if stable >= 2 || start.elapsed() >= Duration::from_millis(900) {
+            if stable >= 2 {
                 return Ok(windows);
             }
+            ensure!(
+                start.elapsed() < Duration::from_millis(900),
+                "workspace {ws} geometry did not settle"
+            );
             previous = stamp;
             thread::sleep(Duration::from_millis(60));
         }
@@ -338,6 +347,10 @@ impl Backend for Hyprland {
             )),
             Placement::Dock { beside, direction } => {
                 self.focus(beside)?;
+                ensure!(
+                    self.focus_before()?.as_deref() == Some(beside),
+                    "dock anchor lost focus"
+                );
                 let d = match direction {
                     Direction::Right => "r",
                     Direction::Down => "d",
