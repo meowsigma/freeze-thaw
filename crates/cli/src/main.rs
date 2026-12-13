@@ -257,7 +257,7 @@ mod platform {
     ) -> Result<Snapshot> {
         let ids = policy::scope(s, ws)?;
         let mut windows = h.capture(&s.root, &ids)?;
-        policy::filter(s, h.instance_signature(), &mut windows);
+        policy::filter(s, h.instance_signature(), &mut windows)?;
         Ok(Snapshot {
             saved: now.format("%F %T").to_string(),
             name: name.filter(|n| !n.is_empty()),
@@ -505,8 +505,11 @@ mod platform {
         let plan = h.build_thaw_plan(&selected, ws)?;
         // Never rotate the original recovery point out of reach during a partial recovery.
         let recovery_path = policy::protect(s, d)?;
-        let ledger = policy::begin(s, h.instance_signature(), &selected, plan.launching())?;
-        let out = match h.execute_thaw(plan) {
+        let mut ledger = policy::begin(s, h.instance_signature(), &selected, std::iter::empty())?;
+        let out = match h.execute_recorded(plan, &mut |slots| {
+            ledger = policy::begin(s, h.instance_signature(), &selected, slots.iter().copied())?;
+            Ok(())
+        }) {
             Ok(out) => out,
             Err(err) => {
                 // Record failed attempts too, so they can be diagnosed later.
@@ -716,9 +719,15 @@ mod platform {
     }
     fn offer(s: &Store, h: &Hyprland, budget: Duration) -> Result<String> {
         let mut warnings = vec![];
-        let Some((src, mut snap)) = s.resolve_source(None, &mut warnings)? else {
+        let Some((src, original)) = s.resolve_source(None, &mut warnings)? else {
             status(h, s)?;
             return Ok("nothing missing".into());
+        };
+        let mut snap = Snapshot {
+            windows: original.windows.clone(),
+            saved: original.saved.clone(),
+            name: original.name.clone(),
+            extra: original.extra.clone(),
         };
         policy::prepare(s, &mut snap, &[], h.instance_signature())?;
         let required = snap
@@ -791,7 +800,7 @@ mod platform {
         match prompt_result(result) {
             // The user asked for it, so report a failed restore but don't fail
             // the service: a restart would offer the same thaw again.
-            Prompt::Accepted => Ok(match thaw(&h, s, Some(&src), &[], Some(&snap)) {
+            Prompt::Accepted => Ok(match thaw(&h, s, Some(&src), &[], Some(&original)) {
                 Ok((message, kind)) => {
                     if kind != Recovery::Complete {
                         notify(&message);

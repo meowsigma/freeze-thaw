@@ -522,16 +522,21 @@ fn find_explicit(
     p: &Profile,
     owned: &mut Launches,
     older: &HashSet<String>,
+    stage: i32,
 ) -> Result<Option<Window>> {
     let urls = tabs(w);
     let start = Instant::now();
     while start.elapsed() < Duration::from_secs(10) {
         let candidates: Vec<_> = candidates(h, p, owned)?
             .into_iter()
-            .filter(|c| !older.contains(&c.address) && class_key(&w.class) == class_key(&c.class))
+            .filter(|c| {
+                c.workspace == stage
+                    && !older.contains(&c.address)
+                    && class_key(&w.class) == class_key(&c.class)
+            })
             .collect();
         if let Some(want) = &urls
-            && !candidates.is_empty()
+            && candidates.len() == 1
         {
             let mut population = h.windows()?;
             add_identities(&mut population);
@@ -541,6 +546,7 @@ fn find_explicit(
             capture_browser_tabs(&mut population);
             if let Some(w) = unique(population.into_iter().filter(|c| {
                 candidates.iter().any(|new| new.address == c.address)
+                    && meta(c, "tab_evidence") == Some("journal")
                     && same_pages(tabs(c), want)
                     && profile_matches(w, c)
             })) {
@@ -701,19 +707,29 @@ pub(crate) fn restore_browsers(
     owned: &mut Launches,
     log: &mut Vec<String>,
     got: &mut BTreeMap<usize, Window>,
+    dispatch: &mut dyn FnMut(&[usize]) -> Result<()>,
 ) -> Result<()> {
     if groups.is_empty() {
         return Ok(());
     }
     h.scope(stage, None, false)?;
 
+    let mut bootstrapped = HashSet::new();
     for group in groups {
         let p = &group.profile;
         let w = &saved[group.members[0]];
         keep_stage(h, stage)?;
-        if let Some(pid) = group.pid {
+        if let Some(pid) = lock_pid(p) {
             owned.browser_process(pid);
+        } else if !bootstrapped.insert(p.root.clone()) || group.pid.is_some() {
+            log.push(
+                "browser singleton changed or unavailable; suppressing second bootstrap".into(),
+            );
+            continue;
         } else if let Some((mode, args)) = &group.bootstrap {
+            if *mode != Mode::Idle {
+                dispatch(&group.members)?;
+            }
             let pid = match browser_launch(w, args) {
                 Ok(pid) => pid,
                 Err(e) => {
@@ -743,12 +759,18 @@ pub(crate) fn restore_browsers(
                     let title = browser_title(&want.title);
                     let subset = windows
                         .iter()
-                        .filter(|c| owned.owns(c) && class_key(&c.class) == class_key(&want.class))
+                        .filter(|c| {
+                            c.workspace == stage
+                                && owned.owns(c)
+                                && class_key(&c.class) == class_key(&want.class)
+                        })
                         // Tab lists identify a window; the title and active tab can be
                         // changed by an extension page, and select_tab fixes the active tab.
                         .filter(|c| match tabs(want) {
                             Some(wanted) => {
-                                same_pages(tabs(c), &wanted) && profile_matches(want, c)
+                                meta(c, "tab_evidence") == Some("journal")
+                                    && same_pages(tabs(c), &wanted)
+                                    && profile_matches(want, c)
                             }
                             None => browser_title(&c.title) == title && distinguishable(&title),
                         })
@@ -784,10 +806,12 @@ pub(crate) fn restore_browsers(
             if let Some(c) = before
                 .iter()
                 .filter(|c| {
-                    owned.owns(c)
+                    c.workspace == stage
+                        && owned.owns(c)
                         && class_key(&w.class) == class_key(&c.class)
                         && meta(c, "browser_root").is_some_and(|v| Path::new(v) == p.root)
                         && profile_matches(w, c)
+                        && meta(c, "tab_evidence") == Some("journal")
                         && tabs(w).is_some_and(|urls| same_pages(tabs(c), &urls))
                 })
                 .min_by_key(|c| &c.address)
@@ -802,12 +826,15 @@ pub(crate) fn restore_browsers(
             if before.iter().any(|c| {
                 owned.owns(c)
                     && meta(c, "browser_root").is_some_and(|v| Path::new(v) == p.root)
-                    && tabs(c).is_none()
+                    && (tabs(c).is_none()
+                        || meta(c, "tab_evidence") != Some("journal")
+                        || c.workspace != stage)
             }) {
                 log.push("unresolved startup window; suppressed duplicate launch".into());
                 continue;
             }
             let older = before.iter().map(|w| w.address.clone()).collect();
+            dispatch(&[i])?;
             match browser_launch(w, &launches[&i].argv) {
                 Ok(pid) => owned.browser_process(pid),
                 Err(e) => {
@@ -815,7 +842,7 @@ pub(crate) fn restore_browsers(
                     continue;
                 }
             }
-            if let Some(c) = find_explicit(h, w, p, owned, &older)? {
+            if let Some(c) = find_explicit(h, w, p, owned, &older, stage)? {
                 owned.pick(&c.address);
                 log.push(format!("opened explicit browser window {}", c.address));
                 to_stage(h, &c, stage, log);

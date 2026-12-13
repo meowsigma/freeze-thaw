@@ -91,9 +91,6 @@ pub(crate) fn terminal_argv(e: &Window) -> Vec<String> {
     argv
 }
 impl ThawPlan {
-    pub fn launching(&self) -> impl Iterator<Item = usize> + '_ {
-        self.launches.keys().copied()
-    }
     fn build(
         snapshot: &Snapshot,
         only: &[i32],

@@ -169,7 +169,9 @@ pub fn pair(saved: &[Window], live: &[Window]) -> Vec<Option<usize>> {
                     && equal("tabs")
                     && equal("active");
                 if !same_process
-                    && (profiles_conflict(a, b)
+                    && (a.extra.get("tab_evidence").is_some_and(|v| v == "inferred")
+                        || b.extra.get("tab_evidence").is_some_and(|v| v == "inferred")
+                        || profiles_conflict(a, b)
                         || (a.extra.contains_key("tabs")
                             && b.extra.contains_key("tabs")
                             && !equal("tabs"))

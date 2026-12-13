@@ -140,7 +140,7 @@ pub fn parse(mut d: &[u8]) -> Option<Vec<Session>> {
         let Some(win) = h.window.filter(|w| !closed.contains(w)) else {
             continue;
         };
-        let nav = h
+        let mut nav = h
             .nav
             .range(h.selected..)
             .next()
@@ -151,16 +151,22 @@ pub fn parse(mut d: &[u8]) -> Option<Vec<Session>> {
                 url: "chrome://newtab/".into(),
                 title: "New Tab".into(),
             });
+        if !h.nav.contains_key(&h.selected) {
+            nav.inferred = true;
+        }
         rows.entry(win).or_default().push((h.position, tab, nav));
     }
     Some(
         rows.into_iter()
             .map(|(win, mut rows)| {
                 rows.sort_by_key(|(position, tab, _)| (*position, *tab));
-                let active = rows
-                    .iter()
-                    .position(|(p, _, _)| *p == active.get(&win).copied().unwrap_or(0))
-                    .unwrap_or(0);
+                let selection = active
+                    .get(&win)
+                    .and_then(|wanted| rows.iter().position(|(p, _, _)| p == wanted));
+                if selection.is_none() {
+                    rows[0].2.inferred = true;
+                }
+                let active = selection.unwrap_or(0);
                 Session {
                     tabs: rows.into_iter().map(|(_, _, t)| t).collect(),
                     active,

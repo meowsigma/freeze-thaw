@@ -52,7 +52,7 @@ pub fn configure(s: &Store, value: &str) -> Result<()> {
 }
 pub fn prepare(s: &Store, d: &mut Snapshot, ws: &[i32], instance: &str) -> Result<()> {
     let ids = scope(s, ws)?;
-    let l = ledger(s, instance);
+    let l = ledger(s, instance)?;
     d.windows
         .retain(|w| ids.is_empty() || ids.contains(&w.workspace));
     freeze_thaw_core::model::sort_windows(&mut d.windows);
@@ -94,18 +94,26 @@ fn key(stamp: &str, w: &Window) -> String {
         .hash(&mut hash);
     format!("{:016x}", hash.finish())
 }
-fn ledger(s: &Store, instance: &str) -> Value {
-    s.get::<Value>("bindings.json")
-        .filter(|v| {
-            v["instance"] == instance
+fn ledger(s: &Store, instance: &str) -> Result<Value> {
+    let path = s.path("bindings.json");
+    if path.try_exists()? {
+        let value: Value = serde_json::from_slice(&fs::read(path)?)
+            .context("invalid bindings.json; inspect recovery state before retrying")?;
+        anyhow::ensure!(
+            value["instance"].is_string()
                 && ["slots", "waiting", "quarantine"]
                     .iter()
-                    .all(|k| v[k].is_object())
-        })
-        .unwrap_or_else(|| json!({"instance":instance,"slots":{},"waiting":{},"quarantine":{}}))
+                    .all(|k| value[k].is_object()),
+            "malformed bindings.json; refusing to drop recovery evidence"
+        );
+        if value["instance"] == instance {
+            return Ok(value);
+        }
+    }
+    Ok(json!({"instance":instance,"slots":{},"waiting":{},"quarantine":{}}))
 }
-pub fn filter(s: &Store, instance: &str, wins: &mut Vec<Window>) {
-    let l = ledger(s, instance);
+pub fn filter(s: &Store, instance: &str, wins: &mut Vec<Window>) -> Result<()> {
+    let l = ledger(s, instance)?;
     wins.retain(|w| {
         let q = &l["quarantine"][&w.address];
         !(q["pid"] == w.pid
@@ -114,6 +122,7 @@ pub fn filter(s: &Store, instance: &str, wins: &mut Vec<Window>) {
                 .get("proc_identity")
                 .is_some_and(|k| k.is_string() && q["process"] == *k))
     });
+    Ok(())
 }
 pub fn begin(
     s: &Store,
@@ -121,7 +130,7 @@ pub fn begin(
     d: &Snapshot,
     slots: impl Iterator<Item = usize>,
 ) -> Result<Value> {
-    let mut l = ledger(s, instance);
+    let mut l = ledger(s, instance)?;
     let deadline = now() + 120.;
     l["waiting"]
         .as_object_mut()
@@ -143,9 +152,19 @@ pub fn finish(
     for row in rows {
         if let Some(w) = row["slot"].as_u64().and_then(|i| d.windows.get(i as usize)) {
             let k = key(&d.saved, w);
-            if row["binding"].is_object() {
+            if row["binding"].is_object()
+                && matches!(row["state"].as_str(), Some("open" | "reopened"))
+                && (row["verification"].is_null() || row["verification"] == "verified")
+            {
                 l["slots"][&k] = row["binding"].clone();
                 l["waiting"].as_object_mut().unwrap().remove(&k);
+            } else {
+                l["slots"].as_object_mut().unwrap().remove(&k);
+                if !w.extra.contains_key("restore_pending")
+                    && (l["waiting"].get(&k).is_some() || row["binding"].is_object())
+                {
+                    l["waiting"][&k] = json!(now() + 120.);
+                }
             }
         }
     }
@@ -231,20 +250,25 @@ mod tests {
             &s,
             l,
             &selected,
-            &[json!({"slot":0,"binding":binding})],
+            &[
+                json!({"slot":0,"state":"open","binding":binding}),
+                json!({"slot":1,"state":"reopened","verification":"failed","binding":binding}),
+            ],
             &[binding],
         )
         .unwrap();
         for _ in 0..4 {
             let mut next = d();
-            filter(&s, "one", &mut next.windows);
+            filter(&s, "one", &mut next.windows).unwrap();
             assert_eq!(next.windows.len(), 8);
             prepare(&s, &mut next, &[], "one").unwrap();
             assert!(next.windows[0].extra.contains_key("restore_binding"));
             assert!(next.windows[1].extra.contains_key("restore_pending"));
+            assert!(!next.windows[1].extra.contains_key("restore_binding"));
+            assert!(!next.windows[2].extra.contains_key("restore_pending"));
         }
         let mut next = d();
-        filter(&s, "two", &mut next.windows);
+        filter(&s, "two", &mut next.windows).unwrap();
         assert_eq!(next.windows.len(), 9);
         prepare(&s, &mut next, &[], "two").unwrap();
         assert!(!next.windows[0].extra.contains_key("restore_binding"));
@@ -256,6 +280,8 @@ mod tests {
                 .len(),
             9
         );
+        s.set("bindings.json", "{").unwrap();
+        assert!(prepare(&s, &mut d(), &[], "one").is_err());
         let _guard = lock(&s).unwrap();
         assert!(lock(&s).is_err());
         fs::remove_dir_all(path).unwrap();

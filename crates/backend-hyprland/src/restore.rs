@@ -98,6 +98,13 @@ impl Hyprland {
         self.execute_thaw(self.build_thaw_plan(&snapshot, scope)?)
     }
     pub fn execute_thaw(&self, plan: ThawPlan) -> Result<Outcome> {
+        self.execute_recorded(plan, &mut |_| Ok(()))
+    }
+    pub fn execute_recorded(
+        &self,
+        plan: ThawPlan,
+        dispatch: &mut dyn FnMut(&[usize]) -> Result<()>,
+    ) -> Result<Outcome> {
         let ThawPlan {
             saved,
             baseline: existing,
@@ -143,8 +150,8 @@ impl Hyprland {
         for (n, session) in sessions {
             if launches.contains_key(&n) && session["found"] == false {
                 out.diagnostics.push(format!(
-                    "saved#{n}: {} session {} not found; directory only",
-                    session["agent"], session["id"]
+                    "saved#{n}: {} session not found; directory only",
+                    session["agent"]
                 ));
             }
         }
@@ -216,12 +223,21 @@ impl Hyprland {
                     &mut run.owned,
                     &mut out.diagnostics,
                     &mut run.browsers,
+                    dispatch,
                 )?;
                 self.check_view(run.expected)?;
-                self.restore_classes(saved, &classes, &launches, &mut run, &mut out.diagnostics)?;
+                self.restore_classes(
+                    saved,
+                    &classes,
+                    &launches,
+                    &mut run,
+                    &mut out.diagnostics,
+                    dispatch,
+                )?;
                 self.park(&mut run, &mut out.diagnostics)?;
                 self.restore_work(
                     saved, work, &monitors, &mut state, &mut out, &mut run, &launches, &cold,
+                    dispatch,
                 )
             })();
             if let Err(e) = &result {
@@ -408,6 +424,7 @@ impl Hyprland {
         run: &mut Run,
         launches: &BTreeMap<usize, Launch>,
         cold_ws: &BTreeSet<i32>,
+        dispatch: &mut dyn FnMut(&[usize]) -> Result<()>,
     ) -> Result<()> {
         for (ws, mut w) in work {
             let first = w
@@ -441,6 +458,7 @@ impl Hyprland {
                     // split an arbitrary retained tile before we can place it.
                     self.scope(run.stage, None, false)?;
                     run.expected = run.stage;
+                    dispatch(&[i])?;
                     apps::launch_planned(self, e, &launches[&i].argv, &mut run.owned)
                 };
                 self.check_view(run.expected)?;
@@ -519,6 +537,7 @@ impl Hyprland {
         launches: &BTreeMap<usize, Launch>,
         run: &mut Run,
         log: &mut Vec<String>,
+        dispatch: &mut dyn FnMut(&[usize]) -> Result<()>,
     ) -> Result<()> {
         use std::{
             thread,
@@ -531,6 +550,9 @@ impl Hyprland {
             run.expected = run.stage;
             let mut seen: BTreeSet<_> = self.windows()?.into_iter().map(|w| w.address).collect();
             let mut found = Vec::new();
+            if group.startup.is_some() {
+                dispatch(&group.members)?;
+            }
             let startup_pid =
                 group
                     .startup
@@ -568,6 +590,7 @@ impl Hyprland {
             }
             while found.len() < group.members.len() {
                 self.check_view(run.expected)?;
+                dispatch(&[group.members[found.len()]])?;
                 match apps::launch_planned(
                     self,
                     first,

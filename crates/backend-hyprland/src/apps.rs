@@ -297,7 +297,14 @@ pub(crate) fn restart_command(cmd: &str) -> Option<String> {
         return agents::restart(cmd);
     }
     let args = shlex::split(cmd)?;
-    let program = Path::new(args.first()?).file_name()?.to_str()?;
+    let executable = Path::new(args.first()?);
+    let program = executable.file_name()?.to_str()?;
+    if args[0] != program
+        && args[0] != format!("/usr/bin/{program}")
+        && args[0] != format!("/bin/{program}")
+    {
+        return None;
+    }
     let rest = &args[1..];
     let safe = match program {
         // Bare, or plain file/page operands. Options such as `+cmd`, `-c`,
@@ -694,6 +701,8 @@ mod tests {
             "less +F log",
             "maki",
             "maki -c",
+            "/tmp/untrusted/vim file",
+            "./ssh server",
             "maki --resume abc",
             "hermes",
             "hermes --resume abc",

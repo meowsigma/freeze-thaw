@@ -270,3 +270,15 @@ fn only_confirmed_blank_tabs_are_restorable_and_order_matters() {
         Some("failed")
     );
 }
+
+#[test]
+fn missing_navigation_or_selection_is_not_a_confirmed_browser_page() {
+    let mut x = b"SNSS\x03\0\0\0".to_vec();
+    record(&mut x, 0, &ints(&[5, 101]));
+    nav(&mut x, 101, 0, "chrome://newtab/", "New Tab");
+    assert!(snss::parse(&x).unwrap()[0].tabs[0].inferred);
+    record(&mut x, 8, &ints(&[5, 0]));
+    assert!(!snss::parse(&x).unwrap()[0].tabs[0].inferred);
+    record(&mut x, 7, &ints(&[101, 3]));
+    assert!(snss::parse(&x).unwrap()[0].tabs[0].inferred);
+}

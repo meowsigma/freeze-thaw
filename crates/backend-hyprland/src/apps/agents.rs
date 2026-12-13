@@ -512,7 +512,9 @@ pub(super) fn capture(w: &mut Window) {
     if let Some(key) = valid_proc_key(w.pid) {
         w.extra.insert("proc_identity".into(), json!(key));
     }
-    observe(w);
+    if observe(w).is_none() {
+        w.extra.insert("foreground_unknown".into(), json!(true));
+    }
 }
 fn outcome(expected: &Session, actual: Option<&Slot>, failed: bool) -> &'static str {
     match actual {
@@ -525,6 +527,9 @@ fn outcome(expected: &Session, actual: Option<&Slot>, failed: bool) -> &'static 
 pub(super) fn check(saved: &Window, live: &Window) -> Option<String> {
     if saved.class != "foot" {
         return None;
+    }
+    if saved.extra.contains_key("foreground_unknown") {
+        return Some("unverified".into());
     }
     let cmd = saved.shell_cmd.as_deref().unwrap_or_default();
     let Some(expected) = decode(cmd).filter(Session::valid) else {
