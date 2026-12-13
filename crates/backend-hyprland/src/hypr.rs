@@ -181,6 +181,14 @@ impl Hyprland {
                     .iter()
                     .any(|w| w.id == ws && Some(w.monitor.as_str()) != monitor)
             {
+                ensure!(
+                    !self.windows()?.iter().any(|w| w.workspace == ws)
+                        && !self
+                            .workspaces()?
+                            .iter()
+                            .any(|w| w.id == ws && w.windows > 0),
+                    "refusing to relocate occupied workspace {ws}"
+                );
                 self.lua(&format!(
                     r#"hl.dsp.workspace.move({{ workspace = "{ws}", monitor = {m} }})"#
                 ))?;
@@ -358,7 +366,11 @@ impl Backend for Hyprland {
                     Direction::Up => "u",
                 };
                 self.lua(&format!(r#"hl.dsp.layout("preselect {d}")"#))?;
-                self.place(address, Placement::Float(false))
+                let result = self.place(address, Placement::Float(false));
+                if result.is_err() {
+                    self.lua(r#"hl.dsp.layout("preselect cancel")"#)?;
+                }
+                result
             }
         }
     }

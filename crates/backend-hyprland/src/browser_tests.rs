@@ -173,37 +173,11 @@ fn legacy_bootstrap_keeps_positionals_and_session_switches() {
 /// Incident 2026-12-08: something took focus during login-time staging and the
 /// whole thaw aborted. Losing the stage must refocus, then carry on, never fail.
 #[test]
-fn staging_focus_loss_refocuses_then_continues() {
-    use browsers::{Hold, hold_stage};
-    use std::cell::Cell;
-    let active = Cell::new(2);
-    let refocus_calls = Cell::new(0);
-    let held = hold_stage(
-        &mut || Ok(active.get()),
-        &mut || {
-            refocus_calls.set(refocus_calls.get() + 1);
-            active.set(4);
-            Ok(())
-        },
-        4,
-        3,
-    );
-    assert_eq!(held, Hold::Held { refocused: 1 });
-    assert_eq!(refocus_calls.get(), 1);
-    // Something keeps stealing focus: give up on the stage, not on the thaw.
-    let stolen = hold_stage(&mut || Ok(2), &mut || Ok(()), 4, 3);
-    assert_eq!(stolen, Hold::Lost);
-    let erroring = hold_stage(
-        &mut || anyhow::bail!("socket busy"),
-        &mut || anyhow::bail!("socket busy"),
-        4,
-        2,
-    );
-    assert_eq!(erroring, Hold::Lost);
+fn staging_focus_loss_stops_placement() {
+    assert!(browsers::stage_guard(Ok(4), 4).is_ok());
+    assert!(browsers::stage_guard(Ok(2), 4).is_err());
+    assert!(browsers::stage_guard(Err(anyhow::anyhow!("disconnected")), 4).is_err());
 }
-
-/// Incident 2026-12-10: the mcp-chrome extension added a welcome tab on start,
-/// so the restored Chromium window's tabs and title no longer matched.
 #[test]
 fn extension_pages_do_not_break_window_identity() {
     use browsers::same_pages;

@@ -26,6 +26,8 @@ use std::{
 pub struct Failed {
     pub error: anyhow::Error,
     pub diagnostics: Vec<String>,
+    pub quarantine: Vec<Value>,
+    pub items: Vec<Value>,
 }
 impl std::fmt::Display for Failed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -53,12 +55,6 @@ struct Work {
     launch: Vec<usize>,
 }
 
-struct Check {
-    ws: i32,
-    known: BTreeMap<usize, String>,
-    fresh: BTreeSet<usize>,
-    missing: usize,
-}
 struct Run {
     stage: i32,
     owned: Launches,
@@ -69,9 +65,7 @@ struct Run {
     parked: BTreeMap<String, i32>,
     class_windows: BTreeMap<usize, Window>,
     class_indices: BTreeSet<usize>,
-    /// Identified windows (address -> saved target workspace), so a failed
-    /// thaw can still move them off the staging workspace.
-    placed: BTreeMap<String, i32>,
+    expected: i32,
 }
 // Guard the compositor option even when restore returns an error or unwinds.
 struct Animation<'a> {
@@ -196,7 +190,12 @@ impl Hyprland {
                     .iter()
                     .flat_map(|g| g.members.iter().copied())
                     .collect(),
-                placed: BTreeMap::new(),
+                expected: monitors
+                    .iter()
+                    .find(|m| m.focused)
+                    .context("no active monitor")?
+                    .active
+                    .id,
             };
             let result = (|| {
                 if let Some(why) = crate::apps::scope_status() {
@@ -204,9 +203,11 @@ impl Hyprland {
                         "apps start without their own scope ({why}); they close if the calling service stops"
                     ));
                 }
-                // Browser and app-group trouble is per-window: report it and keep
-                // restoring everything else instead of abandoning the thaw.
-                if let Err(e) = browsers::restore_browsers(
+                self.check_view(run.expected)?;
+                if !browsers.is_empty() {
+                    run.expected = stage;
+                }
+                browsers::restore_browsers(
                     self,
                     saved,
                     &browsers,
@@ -215,24 +216,9 @@ impl Hyprland {
                     &mut run.owned,
                     &mut out.diagnostics,
                     &mut run.browsers,
-                ) {
-                    out.diagnostics
-                        .push(format!("browser restore stopped early: {e:#}"));
-                }
-                if let Err(e) = self.restore_classes(
-                    saved,
-                    &classes,
-                    &launches,
-                    &monitors,
-                    &mut run,
-                    &mut out.diagnostics,
-                ) {
-                    out.diagnostics
-                        .push(format!("app restore stopped early: {e:#}"));
-                }
-                for (i, c) in run.browsers.iter().chain(run.class_windows.iter()) {
-                    run.placed.insert(c.address.clone(), saved[*i].workspace);
-                }
+                )?;
+                self.check_view(run.expected)?;
+                self.restore_classes(saved, &classes, &launches, &mut run, &mut out.diagnostics)?;
                 self.park(&mut run, &mut out.diagnostics)?;
                 self.restore_work(
                     saved, work, &monitors, &mut state, &mut out, &mut run, &launches, &cold,
@@ -240,56 +226,40 @@ impl Hyprland {
             })();
             if let Err(e) = &result {
                 out.diagnostics.push(format!("thaw failed: {e:#}"));
-                self.salvage(&mut run, &mut out.diagnostics);
             }
-            let view = self.return_views(&monitors, focus.as_deref());
+            let view = if result.is_ok() {
+                self.check_view(run.expected)
+                    .and_then(|()| self.return_views(&monitors, focus.as_deref()))
+            } else {
+                Ok(())
+            };
             let animations = animation.restore();
+            let observed = self.windows();
+            if let Ok(windows) = &observed {
+                for w in windows {
+                    if (run.parked.contains_key(&w.address)
+                        || (w.workspace == run.stage && run.owned.dedicated(w)))
+                        && let Some(value) = binding(w)
+                    {
+                        out.quarantine.push(value);
+                    }
+                }
+            }
+            let result = result.and_then(|checks| {
+                view?;
+                animations?;
+                observed?;
+                Ok(checks)
+            });
             if let Err(e) = result {
+                let items=state.iter().map(|(&i,&status)|json!({"slot":i,"ws":saved[i].workspace,"state":status,"verification":"interrupted"})).collect();
                 return Err(Failed {
                     error: e,
                     diagnostics: out.diagnostics,
+                    quarantine: out.quarantine,
+                    items,
                 }
                 .into());
-            }
-            view?;
-            animations?;
-            for w in self.windows()? {
-                if (run.parked.contains_key(&w.address)
-                    || (w.workspace == run.stage && run.owned.owns(&w)))
-                    && let Some(binding) = binding(&w)
-                {
-                    out.quarantine.push(binding);
-                }
-            }
-            for Check {
-                ws,
-                known,
-                fresh,
-                mut missing,
-            } in result?
-            {
-                out.addresses.extend(known.clone());
-                let mut current = self.settle(ws)?;
-                name_outputs(&mut current, &self.monitors()?);
-                let desired: Vec<_> = known
-                    .iter()
-                    .map(|(i, a)| (a.as_str(), &saved[*i]))
-                    .collect();
-                for i in fresh {
-                    if !current
-                        .iter()
-                        .any(|w| w.address == known[&i] && w.workspace == ws)
-                    {
-                        state.insert(i, "failed");
-                        missing += 1;
-                    }
-                }
-                let diff = planner::verify_layout(ws, &desired, &current);
-                if !diff.different.is_empty() || diff.extra_tiled > 0 || missing > 0 {
-                    out.diagnostics.push(format!("ws{ws} settled layout off: {} differing, {} extra tiled, {missing} missing",diff.different.len(),diff.extra_tiled));
-                }
-                out.off += diff.different.len();
-                out.layout.insert(ws, layout(&diff, missing, false));
             }
             let mut counts = BTreeMap::<_, usize>::new();
             for ws in run.parked.values() {
@@ -299,25 +269,6 @@ impl Hyprland {
                 .into_iter()
                 .map(|(ws, count)| json!({"workspace":ws,"count":count}))
                 .collect();
-        } else {
-            let mut existing = existing;
-            name_outputs(&mut existing, &monitors);
-            for (ws, w) in &work {
-                let desired: Vec<_> = w
-                    .known
-                    .iter()
-                    .map(|(i, a)| (a.as_str(), &saved[*i]))
-                    .collect();
-                let diff = planner::verify_layout(*ws, &desired, &existing);
-                out.off += diff.different.len();
-                let missing = state
-                    .iter()
-                    .filter(|(i, s)| {
-                        saved[**i].workspace == *ws && matches!(**s, "failed" | "elsewhere")
-                    })
-                    .count();
-                out.layout.insert(*ws, layout(&diff, missing, false));
-            }
         }
         // A mapped Foot surface predates its child TUI. Share a single deadline
         // across all launches rather than waiting per terminal.
@@ -340,9 +291,55 @@ impl Hyprland {
             }
             std::thread::sleep(std::time::Duration::from_millis(400));
         };
+        let mut unstable = BTreeSet::new();
+        let workspaces: BTreeSet<_> = state.keys().map(|&i| saved[i].workspace).collect();
+        for &ws in &workspaces {
+            match self.settle(ws) {
+                Ok(w) => final_windows = w,
+                Err(err) => {
+                    unstable.insert(ws);
+                    out.diagnostics.push(format!("ws{ws}: {err:#}"));
+                }
+            }
+        }
+        name_outputs(&mut final_windows, &self.monitors()?);
         if saved.iter().any(|w| w.extra.contains_key("tabs")) {
             browsers::add_identities(&mut final_windows);
             browsers::capture_browser_tabs(&mut final_windows);
+        }
+        for ws in workspaces {
+            let desired: Vec<_> = out
+                .addresses
+                .iter()
+                .filter(|(i, _)| saved[**i].workspace == ws)
+                .map(|(&i, addr)| (addr.as_str(), &saved[i]))
+                .collect();
+            let missing = state
+                .keys()
+                .filter(|&&i| {
+                    saved[i].workspace == ws
+                        && !out.addresses.get(&i).is_some_and(|addr| {
+                            final_windows
+                                .iter()
+                                .any(|w| w.address == *addr && w.workspace == ws)
+                        })
+                })
+                .count();
+            let diff = planner::verify_layout(ws, &desired, &final_windows);
+            out.off += diff.different.len();
+            let mut row = layout(&diff, missing, false);
+            if unstable.contains(&ws) {
+                row["state"] = json!("off");
+                row["unsettled"] = json!(true);
+            }
+            if row["state"] != "exact" {
+                out.diagnostics.push(format!(
+                    "ws{ws} settled layout off: {} differing, {} extra tiled, {missing} missing",
+                    diff.different.len(),
+                    diff.extra_tiled
+                ));
+            }
+            out.layout.insert(ws, row);
         }
         for (i, mut s) in state {
             let live = out
@@ -411,8 +408,7 @@ impl Hyprland {
         run: &mut Run,
         launches: &BTreeMap<usize, Launch>,
         cold_ws: &BTreeSet<i32>,
-    ) -> Result<Vec<Check>> {
-        let mut verify = vec![];
+    ) -> Result<()> {
         for (ws, mut w) in work {
             let first = w
                 .launch
@@ -433,15 +429,8 @@ impl Hyprland {
                 .any(|c| c.workspace == ws && !w.known.values().any(|a| a == &c.address));
             let cold = cold_ws.contains(&ws);
             let mut fresh = BTreeSet::new();
-            let mut missing = state
-                .iter()
-                .filter(|(i, s)| {
-                    saved[**i].workspace == ws
-                        && matches!(**s, "failed" | "elsewhere")
-                        && !launches.contains_key(i)
-                })
-                .count();
             for i in w.launch {
+                self.check_view(run.expected)?;
                 let e = &saved[i];
                 let found = if run.browser_indices.contains(&i) {
                     Ok(run.browsers.remove(&i))
@@ -450,20 +439,19 @@ impl Hyprland {
                 } else {
                     // Launch off-workspace so a new tiled client does not temporarily
                     // split an arbitrary retained tile before we can place it.
-                    self.scope(
-                        if cold { ws } else { run.stage },
-                        mon,
-                        cold && !has_unrelated,
-                    )?;
+                    self.scope(run.stage, None, false)?;
+                    run.expected = run.stage;
                     apps::launch_planned(self, e, &launches[&i].argv, &mut run.owned)
                 };
+                self.check_view(run.expected)?;
                 match found {
                     Ok(Some(c)) => {
                         run.owned.pick(&c.address);
-                        run.placed.insert(c.address.clone(), ws);
+                        out.addresses.insert(i, c.address.clone());
                         self.place(&c.address, Placement::Float(true))?;
                         if c.workspace != ws {
                             self.scope(ws, mon, cold && !has_unrelated)?;
+                            run.expected = ws;
                             self.place(&c.address, Placement::Workspace(ws))?;
                         }
                         fresh.insert(i);
@@ -471,14 +459,12 @@ impl Hyprland {
                         state.insert(i, "reopened");
                     }
                     Ok(None) => {
-                        missing += 1;
                         out.diagnostics.push(format!(
                             "ws{ws} {}: no confidently identified window",
                             label(e)
                         ));
                     }
                     Err(err) => {
-                        missing += 1;
                         out.diagnostics
                             .push(format!("ws{ws} {}: {err:#}", label(e)));
                     }
@@ -486,15 +472,11 @@ impl Hyprland {
             }
             self.park(run, &mut out.diagnostics)?;
             if fresh.is_empty() {
-                verify.push(Check {
-                    ws,
-                    known: w.known,
-                    fresh,
-                    missing,
-                });
                 continue;
             }
+            self.check_view(run.expected)?;
             self.scope(ws, mon, false)?;
+            run.expected = ws;
             for &i in &fresh {
                 let e = &saved[i];
                 if e.floating {
@@ -515,26 +497,26 @@ impl Hyprland {
                     .map(|&i| (i, &saved[i]))
                     .collect();
                 if let Err(err) = self.restore_splits(ws, &w.known, &tiled, &fresh) {
+                    self.check_view(ws)?;
+                    if err.to_string().contains("focus")
+                        || err.to_string().contains("identity")
+                        || err.to_string().contains("missing or moved")
+                    {
+                        return Err(err);
+                    }
                     out.diagnostics
                         .push(format!("ws{ws} stopped split reconstruction: {err:#}"));
                 }
             }
-            verify.push(Check {
-                ws,
-                known: w.known,
-                fresh,
-                missing,
-            });
         }
         self.park(run, &mut out.diagnostics)?;
-        Ok(verify)
+        Ok(())
     }
     fn restore_classes(
         &self,
         saved: &[Window],
         groups: &[ClassGroup],
         launches: &BTreeMap<usize, Launch>,
-        monitors: &[Monitor],
         run: &mut Run,
         log: &mut Vec<String>,
     ) -> Result<()> {
@@ -544,11 +526,9 @@ impl Hyprland {
         };
         for group in groups {
             let first = &saved[group.members[0]];
-            let mon = monitors.iter().find(|m| {
-                m.name == first.monitor_name
-                    || (first.monitor_name.is_empty() && m.id == first.monitor)
-            });
-            self.scope(first.workspace, mon.map(|m| m.name.as_str()), true)?;
+            self.check_view(run.expected)?;
+            self.scope(run.stage, None, false)?;
+            run.expected = run.stage;
             let mut seen: BTreeSet<_> = self.windows()?.into_iter().map(|w| w.address).collect();
             let mut found = Vec::new();
             let startup_pid =
@@ -587,6 +567,7 @@ impl Hyprland {
                 }
             }
             while found.len() < group.members.len() {
+                self.check_view(run.expected)?;
                 match apps::launch_planned(
                     self,
                     first,
@@ -610,6 +591,7 @@ impl Hyprland {
                     }
                 }
             }
+            self.check_view(run.expected)?;
             let titles: Vec<_> = found
                 .iter()
                 .map(|w| (w.address.as_str(), w.title.as_str()))
@@ -631,52 +613,21 @@ impl Hyprland {
         }
         Ok(())
     }
-    /// Best effort after a failed thaw: windows we identified go to their saved
-    /// workspace, anything else we launched is parked as a stray. Never touches
-    /// windows that existed before the thaw.
-    fn salvage(&self, run: &mut Run, log: &mut Vec<String>) {
-        let live = match self.windows() {
-            Ok(live) => live,
-            Err(e) => {
-                log.push(format!("cleanup: listing windows: {e:#}"));
-                return;
-            }
-        };
-        let mut moved = 0;
-        for w in &live {
-            let Some(&ws) = run.placed.get(&w.address) else {
-                continue;
-            };
-            if w.workspace == ws {
-                continue;
-            }
-            match self.place(&w.address, Placement::Workspace(ws)) {
-                Ok(()) => moved += 1,
-                Err(e) => log.push(format!("cleanup {}: {e:#}", w.address)),
-            }
-        }
-        for addr in run.placed.keys() {
-            run.owned.pick(addr);
-        }
-        if let Err(e) = self.park(run, log) {
-            log.push(format!("cleanup: parking strays: {e:#}"));
-        }
-        let left = self.windows().map_or(0, |now| {
-            now.iter()
-                .filter(|w| w.workspace == run.stage && run.placed.contains_key(&w.address))
-                .count()
-        });
-        log.push(format!(
-            "cleanup: moved {moved} identified windows to their workspaces; {left} left on staging ws{}",
-            run.stage
-        ));
+    fn check_view(&self, expected: i32) -> Result<()> {
+        anyhow::ensure!(
+            self.query::<freeze_thaw_core::model::Workspace>("activeworkspace")?
+                .id
+                == expected,
+            "workspace changed during restore; stopping placement"
+        );
+        Ok(())
     }
     fn park(&self, run: &mut Run, log: &mut Vec<String>) -> Result<()> {
         let current = self.windows()?;
         let pending: Vec<_> = current
             .iter()
             .filter(|w| {
-                run.owned.owns(w)
+                run.owned.dedicated(w)
                     && w.workspace == run.stage
                     && !run.parked.contains_key(&w.address)
             })
@@ -688,7 +639,7 @@ impl Hyprland {
         let occupied: Vec<_> = current
             .iter()
             .filter(|w| {
-                !run.owned.owns(w)
+                !run.owned.dedicated(w)
                     && run.parked.get(&w.address) != Some(&w.workspace)
                     && !run
                         .browsers

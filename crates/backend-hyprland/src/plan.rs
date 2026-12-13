@@ -133,7 +133,7 @@ impl ThawPlan {
             .filter(|w| w.workspace > 0)
             .map(|w| w.workspace)
             .filter(|ws| {
-                !baseline.iter().any(|w| w.workspace == *ws && !w.floating)
+                !baseline.iter().any(|w| w.workspace == *ws)
                     && !saved.iter().zip(&matched).any(|(w, m)| {
                         w.workspace == *ws && m.is_some_and(|j| baseline[j].workspace == *ws)
                     })

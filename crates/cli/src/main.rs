@@ -511,13 +511,17 @@ mod platform {
             Err(err) => {
                 // Record failed attempts too, so they can be diagnosed later.
                 // pending-thaw stays set: the windows are still missing.
-                let log = match err.downcast_ref::<Failed>() {
+                let interrupted = err.downcast_ref::<Failed>();
+                if let Some(f) = interrupted {
+                    policy::finish(s, ledger, &selected, &f.items, &f.quarantine)?;
+                }
+                let log = match interrupted {
                     Some(f) => f.diagnostics.clone(),
                     None => vec![format!("thaw failed: {err:#}")],
                 };
                 let _ = policy::receipt(
                     s,
-                    &json!({"at":epoch(),"failed":true,"error":format!("{err:#}"),"items":[],"layout":{},"strays":[]}),
+                    &json!({"at":epoch(),"failed":true,"error":format!("{err:#}"),"items":interrupted.map(|f|&f.items),"layout":{},"strays":interrupted.map(|f|f.quarantine.len()),"recovery":recovery_path.file_name()}),
                 );
                 let _ = s.set("restore.log", &log.join("\n"));
                 let _ = status(h, s);

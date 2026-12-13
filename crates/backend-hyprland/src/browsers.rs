@@ -420,6 +420,7 @@ fn lock_pid(p: &Profile) -> Option<u32> {
 pub(crate) struct Launches {
     baseline: HashSet<String>,
     processes: HashMap<u32, String>,
+    shared: HashSet<u32>,
     picked: HashSet<String>,
     pub(crate) parked: HashSet<String>,
 }
@@ -428,9 +429,19 @@ impl Launches {
         Self {
             baseline: before.iter().map(|w| w.address.clone()).collect(),
             processes: HashMap::new(),
+            shared: HashSet::new(),
             picked: HashSet::new(),
             parked: HashSet::new(),
         }
+    }
+    fn browser_process(&mut self, pid: u32) {
+        self.shared.insert(pid);
+        self.track(pid);
+    }
+    pub(crate) fn dedicated(&self, c: &Window) -> bool {
+        self.processes
+            .keys()
+            .any(|pid| !self.shared.contains(pid) && self.belongs_to(c, *pid))
     }
     pub(crate) fn track(&mut self, pid: u32) {
         if let Some(key) = valid_proc_key(pid) {
@@ -465,7 +476,7 @@ impl Launches {
 }
 fn candidates(h: &Hyprland, p: &Profile, owned: &mut Launches) -> Result<Vec<Window>> {
     if let Some(pid) = lock_pid(p) {
-        owned.track(pid);
+        owned.browser_process(pid);
     }
     Ok(h.windows()?
         .into_iter()
@@ -654,64 +665,15 @@ fn note_merged(h: &Hyprland, w: &Window, before: &[Window], log: &mut Vec<String
     }
 }
 
-/// Outcome of trying to keep the browser staging workspace active.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Hold {
-    /// The stage was active (possibly after refocusing it).
-    Held { refocused: usize },
-    /// Something kept taking focus; launches continue on whatever is active
-    /// and windows are moved to their targets by address afterwards.
-    Lost,
+pub(crate) fn stage_guard(active: Result<i32>, stage: i32) -> Result<()> {
+    anyhow::ensure!(
+        active? == stage,
+        "staging workspace changed; stopping restore"
+    );
+    Ok(())
 }
-
-/// Keep the staging workspace active without ever failing the thaw.
-///
-/// At login, autostarted apps, notifications and the owner's own clicks can
-/// switch workspaces while browsers are staged. Losing the stage only means a
-/// new window may map somewhere else first; every identified window is placed
-/// by address later, so this re-focuses a few times and then carries on.
-pub(crate) fn hold_stage(
-    active: &mut dyn FnMut() -> Result<i32>,
-    refocus: &mut dyn FnMut() -> Result<()>,
-    stage: i32,
-    attempts: usize,
-) -> Hold {
-    let mut refocused = 0;
-    loop {
-        match active() {
-            Ok(id) if id == stage => return Hold::Held { refocused },
-            _ if refocused >= attempts => return Hold::Lost,
-            _ => {}
-        }
-        refocused += 1;
-        let _ = refocus();
-        thread::sleep(Duration::from_millis(60));
-    }
-}
-
-/// Refocus budget for the whole browser restore, so a thaw never fights the
-/// owner for focus: once the stage is lost, stop refocusing.
-fn keep_stage(h: &Hyprland, stage: i32, lost: &mut bool, log: &mut Vec<String>) {
-    if *lost {
-        return;
-    }
-    match hold_stage(
-        &mut || Ok(h.query::<Workspace>("activeworkspace")?.id),
-        &mut || h.scope(stage, None, false),
-        stage,
-        3,
-    ) {
-        Hold::Held { refocused: 0 } => {}
-        Hold::Held { refocused } => log.push(format!(
-            "browser staging: focus left ws{stage}; refocused ({refocused}x)"
-        )),
-        Hold::Lost => {
-            *lost = true;
-            log.push(format!(
-                "browser staging: could not keep ws{stage} focused; continuing and placing windows by address"
-            ));
-        }
-    }
+fn keep_stage(h: &Hyprland, stage: i32) -> Result<()> {
+    stage_guard(h.query::<Workspace>("activeworkspace").map(|w| w.id), stage)
 }
 
 /// Keep identified browser windows off target workspaces until placement, even
@@ -744,13 +706,13 @@ pub(crate) fn restore_browsers(
         return Ok(());
     }
     h.scope(stage, None, false)?;
-    let mut lost = false;
+
     for group in groups {
         let p = &group.profile;
         let w = &saved[group.members[0]];
-        keep_stage(h, stage, &mut lost, log);
+        keep_stage(h, stage)?;
         if let Some(pid) = group.pid {
-            owned.track(pid);
+            owned.browser_process(pid);
         } else if let Some((mode, args)) = &group.bootstrap {
             let pid = match browser_launch(w, args) {
                 Ok(pid) => pid,
@@ -759,12 +721,12 @@ pub(crate) fn restore_browsers(
                     continue;
                 }
             };
-            owned.track(pid);
+            owned.browser_process(pid);
             if *mode == Mode::Idle {
                 let start = Instant::now();
                 while start.elapsed() < Duration::from_secs(5) {
                     if let Some(pid) = lock_pid(p) {
-                        owned.track(pid);
+                        owned.browser_process(pid);
                         break;
                     }
                     thread::sleep(Duration::from_millis(100));
@@ -802,7 +764,7 @@ pub(crate) fn restore_browsers(
                         owned.pick(&c.address);
                         log.push(format!("reused browser startup window {}", c.address));
                         to_stage(h, &c, stage, log);
-                        keep_stage(h, stage, &mut lost, log);
+                        keep_stage(h, stage)?;
                         select_tab(h, want, &c, stage, log)?;
                         got.insert(i, c);
                     }
@@ -814,7 +776,7 @@ pub(crate) fn restore_browsers(
                 continue;
             }
             let w = &saved[i];
-            keep_stage(h, stage, &mut lost, log);
+            keep_stage(h, stage)?;
             // Delayed startup can deliver another saved window while its sibling is being placed.
             let mut before = h.windows()?;
             add_identities(&mut before);
@@ -832,7 +794,7 @@ pub(crate) fn restore_browsers(
             {
                 owned.pick(&c.address);
                 to_stage(h, c, stage, log);
-                keep_stage(h, stage, &mut lost, log);
+                keep_stage(h, stage)?;
                 select_tab(h, w, c, stage, log)?;
                 got.insert(i, c.clone());
                 continue;
@@ -847,7 +809,7 @@ pub(crate) fn restore_browsers(
             }
             let older = before.iter().map(|w| w.address.clone()).collect();
             match browser_launch(w, &launches[&i].argv) {
-                Ok(pid) => owned.track(pid),
+                Ok(pid) => owned.browser_process(pid),
                 Err(e) => {
                     log.push(format!("browser explicit launch failed: {e:#}"));
                     continue;
@@ -857,14 +819,14 @@ pub(crate) fn restore_browsers(
                 owned.pick(&c.address);
                 log.push(format!("opened explicit browser window {}", c.address));
                 to_stage(h, &c, stage, log);
-                keep_stage(h, stage, &mut lost, log);
+                keep_stage(h, stage)?;
                 select_tab(h, w, &c, stage, log)?;
                 got.insert(i, c);
             }
             note_merged(h, w, &before, log);
         }
         // Keep the stage active through a quiet interval so late windows do not enter the target.
-        keep_stage(h, stage, &mut lost, log);
+        keep_stage(h, stage)?;
         wait_startup(h, p, owned)?;
     }
     Ok(())
