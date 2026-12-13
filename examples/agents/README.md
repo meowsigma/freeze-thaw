@@ -16,7 +16,7 @@ Look at `verification` in `last-thaw.json`, not just the count of reopened windo
   `~/.pi/agent/extensions/`). The first message must be persisted. Only regular
   session files in the default store qualify. Session change and shutdown clear the old receipt.
 - **Maki**: checks for exactly one write lock held by the foreground Maki process
-  under `sessions/locks/UUID`, and a matching `sessions/UUID.jsonl` header in the
+  under `sessions/locks/ID`, and a matching `sessions/ID.jsonl` header (Base58 or UUID) in the
   same XDG state store. Multiple claims, missing headers and legacy layouts are
   not guessed. A bare command in an older snapshot cannot identify the session.
   See [Maki storage](https://github.com/tontinton/maki/blob/main/maki-storage/src/sessions.rs).

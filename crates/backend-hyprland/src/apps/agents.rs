@@ -62,6 +62,24 @@ fn uuid(s: &str) -> bool {
             }
         })
 }
+// Maki 0.7 uses Bitcoin Base58 for a 16-byte identifier. Each leading
+// '1' encodes a zero byte; reject noncanonical lengths and overflow.
+fn maki_id(s: &str) -> bool {
+    if uuid(s) {
+        return true;
+    }
+    const ALPHABET: &[u8] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+    if !(16..=22).contains(&s.len()) {
+        return false;
+    }
+    let Some(value) = s.bytes().try_fold(0u128, |n, c| {
+        let digit = ALPHABET.iter().position(|b| *b == c)? as u128;
+        n.checked_mul(58)?.checked_add(digit)
+    }) else {
+        return false;
+    };
+    s.bytes().take_while(|b| *b == b'1').count() == (value.leading_zeros() / 8) as usize
+}
 fn maki_store() -> PathBuf {
     env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
@@ -96,7 +114,7 @@ impl Session {
                     && self.store == home().join(".gemini/antigravity-cli")
             }
             Agent::Maki => {
-                uuid(&self.id)
+                maki_id(&self.id)
                     && self.store == maki_store()
                     && self.file.as_ref()
                         == Some(
@@ -287,7 +305,7 @@ fn environment_field(pid: u32, key: &str) -> Option<String> {
     let value = std::str::from_utf8(values.next()?).ok()?;
     values.next().is_none().then(|| value.to_owned())
 }
-// Stock Maki holds sessions/locks/<uuid> and persists sessions/<uuid>.jsonl.
+// Stock Maki holds sessions/locks/<id> and persists sessions/<id>.jsonl.
 // Require a unique write lock AND an independently matching durable header.
 fn maki_header(path: &Path, id: &str) -> bool {
     use std::io::{BufRead, BufReader};
@@ -330,7 +348,7 @@ fn maki_session(pid: u32) -> Option<Session> {
         }
         let name = path.file_name()?.to_str()?;
         let info = text(&proc(pid, "fdinfo").join(entry.file_name()));
-        if !uuid(name)
+        if !maki_id(name)
             || id.is_some()
             || !info
                 .lines()
@@ -651,6 +669,24 @@ mod tests {
             store: home().join(".gemini/antigravity-cli"),
             profile: None,
             file: None,
+        }
+    }
+    #[test]
+    fn maki_ids_match_16_byte_session_names() {
+        for valid in [
+            "ChyFP4C1Ei3KxByDKpcyG",
+            "9D8g1dHAsMjgAHXWbvMfty",
+            "1111111111111111",
+        ] {
+            assert!(maki_id(valid));
+        }
+        for bad in [
+            "ChyFP4C1Ei3KxByDKpcy0",
+            "zzzzzzzzzzzzzzzzzzzzzz",
+            "11111111111111111",
+            "../ChyFP4C1Ei3KxByDKpcyG",
+        ] {
+            assert!(!maki_id(bad));
         }
     }
     #[test]
