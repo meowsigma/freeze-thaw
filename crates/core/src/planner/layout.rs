@@ -24,7 +24,7 @@ impl Rect {
         Some(rect)
     }
 }
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Seam {
     pub anchor: usize,
     pub child: usize,
@@ -48,7 +48,7 @@ impl Seam {
         (0 < span && span < available).then_some(span as i32)
     }
 }
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Reconstruction {
     pub initial: BTreeMap<usize, Rect>,
     pub seams: Vec<Seam>,
@@ -57,6 +57,13 @@ pub struct Reconstruction {
 /// Each initial tile must already occupy its collapsed subtree. Never remove
 /// retained leaves to manufacture a missing parent in a warm workspace.
 pub fn reconstruct(items: &[(usize, &Window)], fresh: &BTreeSet<usize>) -> Option<Reconstruction> {
+    reconstruct_for(items, fresh, &BTreeMap::new())
+}
+pub fn reconstruct_for(
+    items: &[(usize, &Window)],
+    fresh: &BTreeSet<usize>,
+    live: &BTreeMap<usize, Rect>,
+) -> Option<Reconstruction> {
     if items.is_empty()
         || items.len() > 128
         || items
@@ -67,15 +74,29 @@ pub fn reconstruct(items: &[(usize, &Window)], fresh: &BTreeSet<usize>) -> Optio
         return None;
     }
     let mut plan = Reconstruction::default();
-    visit(&mut items.to_vec(), fresh, &mut plan)?;
+    visit(&mut items.to_vec(), fresh, &mut plan, live, &mut 1024usize)?;
     Some(plan)
 }
 fn visit(
     items: &mut [(usize, &Window)],
     fresh: &BTreeSet<usize>,
     plan: &mut Reconstruction,
+    live: &BTreeMap<usize, Rect>,
+    budget: &mut usize,
 ) -> Option<()> {
+    *budget = budget.checked_sub(1)?;
     let parent = Rect::bounds(items)?;
+    // A retained rectangle may span fresh descendants, but never two retained branches.
+    let mut retained_ids = items
+        .iter()
+        .filter(|(i, _)| !fresh.contains(i))
+        .map(|(i, _)| *i);
+    if let Some(id) = retained_ids.next()
+        && retained_ids.next().is_none()
+        && live.get(&id).is_some_and(|r| *r != parent)
+    {
+        return None;
+    }
     if items.len() == 1 {
         plan.initial.insert(items[0].0, parent);
         return Some(());
@@ -96,20 +117,31 @@ fn visit(
                 cuts.push((l.size[a].abs_diff(r.size[a]), i, l, r));
             }
         }
-        if let Some((_, i, l, r)) = cuts.into_iter().min_by_key(|c| c.0) {
-            let (left, right) = items.split_at_mut(i);
+        cuts.sort_by_key(|c| c.0);
+        for (_, i, l, r) in cuts {
+            if *budget == 0 {
+                return None;
+            }
+            let mut trial = items.to_vec();
+            let (left, right) = trial.split_at_mut(i);
             let retained =
                 |xs: &[(usize, &Window)]| xs.iter().filter(|(id, _)| !fresh.contains(id)).count();
             let (nl, nr) = (retained(left), retained(right));
             let at = plan.seams.len();
-            visit(left, fresh, plan)?;
-            visit(right, fresh, plan)?;
+            if nl + nr > 1 && (nl == 0 || nr == 0) {
+                continue;
+            }
+            let previous = plan.clone();
+            if visit(left, fresh, plan, live, budget).is_none()
+                || visit(right, fresh, plan, live, budget).is_none()
+            {
+                *plan = previous;
+                continue;
+            }
             if nl > 0 && nr > 0 {
                 return Some(());
             }
-            if nl + nr > 1 {
-                return None;
-            }
+
             let root = |xs: &[(usize, &Window)]| {
                 xs.iter()
                     .find(|(id, _)| plan.initial.contains_key(id))
@@ -227,6 +259,35 @@ mod tests {
         live.monitor_name = "DP-1".into();
         live.address = "0x2".into();
         assert_eq!(check(live), [0]);
+    }
+    #[test]
+    fn warm_retained_topology_selects_an_alternative_axis() {
+        let tiles = [
+            tile(0, 0, 100, 45),
+            tile(110, 0, 100, 45),
+            tile(0, 55, 100, 45),
+            tile(110, 55, 100, 45),
+        ];
+        let rows: Vec<_> = tiles.iter().enumerate().collect();
+        let live = BTreeMap::from([
+            (
+                0,
+                Rect {
+                    at: [0, 0],
+                    size: [210, 45],
+                },
+            ),
+            (
+                2,
+                Rect {
+                    at: [0, 55],
+                    size: [210, 45],
+                },
+            ),
+        ]);
+        let plan = reconstruct_for(&rows, &BTreeSet::from([1, 3]), &live).unwrap();
+        assert_eq!(plan.initial, live);
+        assert_eq!(plan.seams.len(), 2);
     }
     #[test]
     fn warm_reverse_split_and_invalid_geometry() {

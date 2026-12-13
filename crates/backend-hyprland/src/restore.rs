@@ -10,7 +10,7 @@ use freeze_thaw_core::{
     model::{Monitor, Snapshot, Window, launchable},
     planner::{
         self,
-        layout::{Rect, reconstruct},
+        layout::{Rect, reconstruct_for},
     },
     status::label,
 };
@@ -731,7 +731,19 @@ impl Hyprland {
         fresh: &BTreeSet<usize>,
     ) -> Result<()> {
         use anyhow::ensure;
-        let plan = reconstruct(tiled, fresh).context("no safe rectangular split tree")?;
+        let initial = self.settle(ws)?;
+        let retained = tiled
+            .iter()
+            .filter(|(i, _)| !fresh.contains(i))
+            .filter_map(|(i, _)| {
+                initial
+                    .iter()
+                    .find(|w| w.workspace == ws && w.address == known[i] && !w.floating)
+                    .map(|w| (*i, Rect::of(w)))
+            })
+            .collect();
+        let plan = reconstruct_for(tiled, fresh, &retained)
+            .context("no compatible split tree for current output and retained windows")?;
         let mut expected = plan.initial;
         let mut identities = BTreeMap::new();
         let mut read = |active: &BTreeMap<usize, Rect>| -> Result<BTreeMap<usize, Rect>> {
