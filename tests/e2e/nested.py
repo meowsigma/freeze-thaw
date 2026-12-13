@@ -11,7 +11,7 @@ rt=root/'runtime'; rt.mkdir(mode=0o700)
 # Use short runtime name for Wayland and Hyprland UNIX sockets.
 short=P('/run/user')/str(os.getuid())/('wt'+format(os.getpid(),'x')); short.symlink_to(rt)
 assert short.resolve().is_relative_to(S)
-base=dict(os.environ)
+base=dict(os.environ,SHELL='/bin/bash')
 for k in ['DISPLAY','WAYLAND_DISPLAY','HYPRLAND_INSTANCE_SIGNATURE','DBUS_SESSION_BUS_ADDRESS','NOTIFY_SOCKET','WAYLAND_SOCKET','CHROME_DESKTOP','LD_PRELOAD','CHROME_USER_DATA_DIR','CHROME_CONFIG_HOME','HERMES_HOME'] : base.pop(k,None)
 for k,v in dict(HOME=str(root/'home'), XDG_RUNTIME_DIR=str(short), XDG_STATE_HOME=str(root/'launcher-state'), XDG_CONFIG_HOME=str(root/'config'), XDG_CACHE_HOME=str(root/'cache'), XDG_DATA_HOME=str(root/'data'), DBUS_SESSION_BUS_ADDRESS='unix:path='+str(short/'no-bus'), WL_STRAY_WS='6',HYPRLAND_NO_SD_VARS='1',HYPRLAND_NO_SD_NOTIFY='1',HYPRLAND_NO_RT='1',HYPRLAND_NO_CRASHREPORTER='1',AQ_DRM_DEVICES='/dev/null').items(): base[k]=v
 P(base['HOME']).mkdir(); shim=root/'bin'; shim.mkdir(); base['PATH']=str(shim)+':'+base['PATH']; notify=shim/'notify-send'; notify.write_text("""#!/usr/bin/python3
@@ -286,7 +286,7 @@ def feature(mode):
     def foot(n):
         name=f'{loc.name}-term-{n}'
         command=f'sleep 600; : {loc}/foot-{n}'
-        p=proc(['foot','--title='+name,'bash','-c',command],d,loc/'apps.log')
+        p=proc(['foot','--title='+name,'--working-directory='+str(loc),'bash','--norc','-i'],d,loc/'apps.log')
         seeded=wait(lambda:next((c for c in rows() if c['pid']==p.pid and c['title']==name),None))
         return p,seeded,command
     seed_pids=[]; job=None
@@ -543,15 +543,20 @@ def ws5_scenarios():
     data=loc/'state/window-layout'
     def views(): return {m['name']:m['activeWorkspace']['id'] for m in json.loads(hs('monitors','-j'))}
     def saved_shape(): return sorted((c['at'],c['size'],c['floating']) for c in rows() if c['workspace']['id']==5)
+    def key(c):
+        return next((a.rsplit('/',1)[-1] for a in cmdline(c['pid']).decode().split('\0') if a.startswith('--working-directory='+str(loc)+'/')),c['title'])
     original=views()
     total=0
     failures=[]
-    for name,shape,cases in SUITES:
+    # Seed each case independently: one wrong restore must not contaminate the next.
+    trials=[(name,shape,[case]) for name,shape,cases in SUITES for case in cases]
+    trials.append(('rollback',SUITES[1][1],[SUITES[1][2][0]]))
+    for name,shape,cases in trials:
         try:
             show_workspace(5,'HDMI-A-1'); wins=[]
             for i,(at,size) in enumerate(shape):
-                title=f'{loc.name}-{i}'; cmd=f"printf '\\033]2;{title}\\007'; sleep 600; : {loc}/{i}"
-                p=proc(['foot','--title='+title,'bash','-c',cmd],d,loc/'apps.log')
+                title=f'{loc.name}-{i}'; slot=loc/title;slot.mkdir(exist_ok=True)
+                p=proc(['foot','--title='+title,'--working-directory='+str(slot),'bash','--norc','-i'],d,loc/'apps.log')
                 c=wait(lambda:next((w for w in rows() if w['pid']==p.pid and w['title']==title),None))
                 assert c['workspace']['id']==5
                 wins.append((c['address'],dict(at=at, size=size, floating=False)))
@@ -561,11 +566,13 @@ def ws5_scenarios():
             run([str(script),'freeze','--quiet'],d)
             snapshot=max((data/'freezes').glob('*.json')); fixture=readj(snapshot)
             for e in fixture['windows']:
-                title=e['title']; e['shell_cmd']=f"printf '\\033]2;{title}\\007'; sleep 600; : {loc}/{title}"
+                title=e['title']; e['cwd']=str(loc/title)
+                # Make the collapsed root impossible after detaching a sibling.
+                if name=='rollback': e['at'][0]+=1
             snapshot.write_text(json.dumps(fixture))
             show_workspace(original['HDMI-A-1'],'HDMI-A-1')
             for label,closeat in cases:
-                before={c['title']:c['pid'] for c in rows() if c['workspace']['id']==5 and c['at'] not in closeat}
+                before={key(c):c['pid'] for c in rows() if c['workspace']['id']==5 and c['at'] not in closeat}
                 foreign=[c for c in rows() if c['workspace']['id']!=5]
                 priorviews=views()
                 previous=[c for c in rows() if c['workspace']['id']==5 and c['at'] in closeat]
@@ -575,12 +582,20 @@ def ws5_scenarios():
                 if label in ('close top-left big','close tiny corner'):
                     exact={e['title']:positions(e) for e in fixture['windows']}
                     retained={c['address']:positions(c) for c in rows()
-                              if c['title'] in before and positions(c)==exact[c['title']]}
-                    message=sample_thaw(argv,d,loc,snapshot,retained,label)
+                              if key(c) in before and positions(c)==exact[key(c)]}
+                    try:message=sample_thaw(argv,d,loc,snapshot,retained,label)
+                    except AssertionError as err:
+                        print('SAMPLE FAILURE',label,err);failures.append((name,label));break
                 else:
                     message=run(argv,d)
-                current={c['title']:c['pid'] for c in rows() if c['workspace']['id']==5}
+                current={key(c):c['pid'] for c in rows() if c['workspace']['id']==5}
                 report=readj(data/'last-thaw.json')
+                if name=='rollback':
+                    assert 'collapsed bounds differ' in (data/'restore.log').read_text()
+                    assert report['layout']['5']['state']=='off' and views()==priorviews
+                    assert {key(c):c['pid'] for c in rows() if not c['floating'] and key(c) in before}==before
+                    print('ROLLBACK PASS retained clients tiled after impossible root')
+                    continue
                 ok=(saved_shape()==target and len(current)==len(shape) and f'reopened {len(previous)}' in message and
                     all(current.get(k)==v for k,v in before.items()) and views()==priorviews and
                     [c for c in rows() if c['workspace']['id']!=5]==foreign and report['layout']['5']['state']=='exact' and not report['strays'])
@@ -590,10 +605,8 @@ def ws5_scenarios():
                     failures.append((name,label))
                     break
                 total+=1
-                live={c['title']:c for c in rows() if c['workspace']['id']==5}
-                for e in fixture['windows']:
-                    c=live[e['title']];e.update(pid=c['pid'],address=c['address'])
-                snapshot.write_text(json.dumps(fixture))
+                live={key(c):c for c in rows() if c['workspace']['id']==5}
+                assert all(positions(live[e['title']])==positions(e) for e in fixture['windows'])
         finally:
             reap(loc);wait(lambda:not rows())
     print(f'PASSED {total}/18')

@@ -48,6 +48,7 @@ pub struct Outcome {
     pub strays: Vec<Value>,
     pub quarantine: Vec<Value>,
     addresses: BTreeMap<usize, String>,
+    retried: BTreeSet<i32>,
 }
 #[derive(Default)]
 struct Work {
@@ -343,7 +344,7 @@ impl Hyprland {
                 .count();
             let diff = planner::verify_layout(ws, &desired, &final_windows);
             out.off += diff.different.len();
-            let mut row = layout(&diff, missing, false);
+            let mut row = layout(&diff, missing, out.retried.contains(&ws));
             if unstable.contains(&ws) {
                 row["state"] = json!("off");
                 row["unsettled"] = json!(true);
@@ -514,7 +515,14 @@ impl Hyprland {
                     .filter(|&&i| !saved[i].floating)
                     .map(|&i| (i, &saved[i]))
                     .collect();
-                if let Err(err) = self.restore_splits(ws, &w.known, &tiled, &fresh) {
+                let mut retry = false;
+                let attempt = self.restore_splits(ws, &w.known, &tiled, &fresh, &mut retry);
+                if retry {
+                    out.retried.insert(ws);
+                    out.diagnostics
+                        .push(format!("ws{ws} collapsed bounds differ; retrying once"));
+                }
+                if let Err(err) = attempt {
                     self.check_view(ws)?;
                     if err.to_string().contains("focus")
                         || err.to_string().contains("identity")
@@ -729,10 +737,11 @@ impl Hyprland {
         known: &BTreeMap<usize, String>,
         tiled: &[(usize, &Window)],
         fresh: &BTreeSet<usize>,
+        retry: &mut bool,
     ) -> Result<()> {
         use anyhow::ensure;
         let initial = self.settle(ws)?;
-        let retained = tiled
+        let retained: BTreeMap<usize, Rect> = tiled
             .iter()
             .filter(|(i, _)| !fresh.contains(i))
             .filter_map(|(i, _)| {
@@ -742,12 +751,75 @@ impl Hyprland {
                     .map(|w| (*i, Rect::of(w)))
             })
             .collect();
+        // Removing a complete branch expands its sibling subtree. Dwindle can
+        // only split one leaf, so temporarily detach displaced siblings while
+        // keeping a live anchor and every already-correct leaf in the tree.
+        let mut insert = fresh.clone();
         let plan = reconstruct_for(tiled, fresh, &retained)
+            .or_else(|| {
+                if retained.len() < 2
+                    || retained.len() > 32
+                    || initial
+                        .iter()
+                        .any(|c| c.workspace == ws && !known.values().any(|a| a == &c.address))
+                {
+                    return None;
+                }
+                let displaced: BTreeSet<_> = tiled
+                    .iter()
+                    .filter_map(|&(i, w)| {
+                        retained.get(&i).filter(|r| **r != Rect::of(w)).map(|_| i)
+                    })
+                    .collect();
+                let fixed: BTreeMap<_, _> = retained
+                    .iter()
+                    .filter(|(i, _)| !displaced.contains(i))
+                    .map(|(&i, &r)| (i, r))
+                    .collect();
+                for pivot in &displaced {
+                    let mut candidate = fresh.clone();
+                    candidate.extend(displaced.iter().filter(|i| *i != pivot).copied());
+                    if let Some(plan) = reconstruct_for(tiled, &candidate, &fixed) {
+                        insert = candidate;
+                        return Some(plan);
+                    }
+                }
+                None
+            })
             .context("no compatible split tree for current output and retained windows")?;
         let mut expected = plan.initial;
-        let mut identities = BTreeMap::new();
-        let mut read = |active: &BTreeMap<usize, Rect>| -> Result<BTreeMap<usize, Rect>> {
+        let rebuilding = insert != *fresh;
+        let membership =
+            |windows: &[Window]| -> Result<BTreeMap<String, (u32, String, i32, String)>> {
+                windows
+                    .iter()
+                    .filter(|c| c.workspace == ws)
+                    .map(|c| {
+                        Ok((
+                            c.address.clone(),
+                            (
+                                c.pid,
+                                c.class.clone(),
+                                c.monitor,
+                                apps::valid_proc_key(c.pid)
+                                    .context("client identity unavailable")?,
+                            ),
+                        ))
+                    })
+                    .collect()
+            };
+        let original = membership(&initial)?;
+        let guard = |live: &[Window]| -> Result<()> {
+            ensure!(
+                membership(live)? == original,
+                "workspace membership or identity changed"
+            );
+            self.check_view(ws)
+        };
+        let before_dispatch = || guard(&self.windows()?);
+        let read = |active: &BTreeMap<usize, Rect>| -> Result<BTreeMap<usize, Rect>> {
             let live = self.settle(ws)?;
+            guard(&live)?;
             let monitors = self.monitors()?;
             let output = monitors
                 .iter()
@@ -776,8 +848,7 @@ impl Hyprland {
                     "output changed"
                 );
                 ensure!(
-                    *identities.entry(i).or_insert(c.pid) == c.pid
-                        && c.floating != active.contains_key(&i),
+                    c.floating != active.contains_key(&i),
                     "tile identity or mode changed"
                 );
                 if !c.floating {
@@ -786,68 +857,152 @@ impl Hyprland {
             }
             Ok(rects)
         };
-        if let Some(&root) = expected.keys().find(|i| fresh.contains(i)) {
-            ensure!(expected.len() == 1, "cannot insert independent root");
-            read(&BTreeMap::new())?;
-            self.place(&known[&root], Placement::Float(false))?;
-        }
-        ensure!(read(&expected)? == expected, "collapsed bounds differ");
-        for seam in plan.seams {
-            let (i, j) = (seam.child, seam.anchor);
-            let child = &known[&i];
-            let anchor = &known[&j];
-            ensure!(fresh.contains(&i), "refusing to move retained tile");
-            let parent = expected[&j];
-            self.place(
-                child,
-                Placement::Dock {
-                    beside: anchor,
-                    direction: seam.direction,
-                },
-            )?;
-            expected.insert(i, seam.child_rect);
-            expected.insert(j, seam.anchor_rect);
-            let observed = read(&expected)?;
-            let focus = self.focus_before()?;
-            ensure!(
-                focus.as_ref() == Some(child) || focus.as_ref() == Some(anchor),
-                "focus moved during split"
-            );
-            if observed == expected {
-                continue;
-            }
-            let axis = seam.axis();
-            let mut actual = observed[&i];
-            let other = observed[&j];
-            let available = i64::from(actual.size[axis]) + i64::from(other.size[axis]);
-            // Only the unsplit siblings may change. Request the new side's
-            // absolute span, never a sequence of coupled final-leaf resizes.
-            let mut after = observed;
-            if valid_pair(parent, actual, other, &seam)
-                && after
-                    .iter()
-                    .all(|(k, r)| *k == i || *k == j || expected[k] == *r)
-            {
-                actual.size[axis] = seam.child_span(available).context("invalid split span")?;
-                let resized = self.place(child, Placement::Resize(actual.size));
-                after = read(&expected)?;
-                ensure!(self.focus_before()? == focus, "focus moved during resize");
-                if after == expected {
-                    resized?;
+        let mut detached = Vec::new();
+        let attempt = (|| -> Result<()> {
+            let mut active = retained.clone();
+            if rebuilding {
+                ensure!(read(&active)? == active, "retained geometry changed");
+                for &(i, w) in tiled {
+                    if !fresh.contains(&i) {
+                        let c = initial
+                            .iter()
+                            .find(|c| c.address == known[&i])
+                            .context("tile missing or moved")?;
+                        ensure!(
+                            w.pid == c.pid
+                                && w.address == c.address
+                                && w.class == c.class
+                                && w.extra
+                                    .get("proc_identity")
+                                    .and_then(Value::as_str)
+                                    .is_some_and(
+                                        |id| apps::valid_proc_key(c.pid).as_deref() == Some(id)
+                                    ),
+                            "retained identity not proven"
+                        );
+                    }
+                }
+                for i in insert.difference(fresh) {
+                    read(&active)?;
+                    before_dispatch()?;
+                    detached.push(*i);
+                    self.place(&known[i], Placement::Float(true))?;
+                    active.remove(i);
                 }
             }
-            if after != expected {
-                // Undo just this insertion, preserving all previously verified seams.
-                ensure!(
-                    self.focus_before()? == focus,
-                    "focus moved; rollback skipped"
-                );
-                self.place(child, Placement::Float(true))?;
-                expected.remove(&i);
-                expected.insert(j, parent);
-                ensure!(read(&expected)? == expected, "split rollback diverged");
-                anyhow::bail!("split diverged; restored previous frontier");
+            let fresh = &insert;
+            if let Some(&root) = expected.keys().find(|i| fresh.contains(i)) {
+                ensure!(expected.len() == 1, "cannot insert independent root");
+                read(&BTreeMap::new())?;
+                self.place(&known[&root], Placement::Float(false))?;
             }
+            if read(&expected)? != expected && tiled.len() == 1 && retained.is_empty() {
+                *retry = true;
+                let addr = &known[&tiled[0].0];
+                self.place(addr, Placement::Float(true))?;
+                read(&BTreeMap::new())?;
+                self.place(addr, Placement::Float(false))?;
+            }
+            ensure!(read(&expected)? == expected, "collapsed bounds differ");
+            for seam in plan.seams {
+                let (i, j) = (seam.child, seam.anchor);
+                let child = &known[&i];
+                let anchor = &known[&j];
+                ensure!(fresh.contains(&i), "refusing to move retained tile");
+                let parent = expected[&j];
+                before_dispatch()?;
+                self.place(
+                    child,
+                    Placement::Dock {
+                        beside: anchor,
+                        direction: seam.direction,
+                    },
+                )?;
+                expected.insert(i, seam.child_rect);
+                expected.insert(j, seam.anchor_rect);
+                let observed = read(&expected)?;
+                let focus = self.focus_before()?;
+                ensure!(
+                    focus.as_ref() == Some(child) || focus.as_ref() == Some(anchor),
+                    "focus moved during split"
+                );
+                if observed == expected {
+                    continue;
+                }
+                let axis = seam.axis();
+                let mut actual = observed[&i];
+                let other = observed[&j];
+                let available = i64::from(actual.size[axis]) + i64::from(other.size[axis]);
+                // Only the unsplit siblings may change. Request the new side's
+                // absolute span, never a sequence of coupled final-leaf resizes.
+                let mut after = observed;
+                if valid_pair(parent, actual, other, &seam)
+                    && after
+                        .iter()
+                        .all(|(k, r)| *k == i || *k == j || expected[k] == *r)
+                {
+                    actual.size[axis] = seam.child_span(available).context("invalid split span")?;
+                    // Dwindle moves the positive edge of the leading tile. Resizing
+                    // the trailing tile instead can invert the requested delta.
+                    before_dispatch()?;
+                    let resized = if seam.child_rect.at[axis] < seam.anchor_rect.at[axis] {
+                        self.place(child, Placement::Resize(actual.size))
+                    } else {
+                        self.place(anchor, Placement::Resize(seam.anchor_rect.size))
+                    };
+                    after = read(&expected)?;
+                    ensure!(self.focus_before()? == focus, "focus moved during resize");
+                    if after == expected {
+                        resized?;
+                    }
+                }
+                if after != expected {
+                    // Undo just this insertion, preserving all previously verified seams.
+                    ensure!(
+                        self.focus_before()? == focus,
+                        "focus moved; rollback skipped"
+                    );
+                    before_dispatch()?;
+                    self.place(child, Placement::Float(true))?;
+                    expected.remove(&i);
+                    expected.insert(j, parent);
+                    ensure!(read(&expected)? == expected, "split rollback diverged");
+                    anyhow::bail!("split diverged; restored previous frontier");
+                }
+            }
+            Ok(())
+        })();
+        if let Err(err) = attempt {
+            if detached.is_empty() {
+                return Err(err);
+            }
+            // Undo temporary mode changes only while we still own the view.
+            // Never chase a departed client or steal focus back from the user.
+            let recover = (|| -> Result<()> {
+                ensure!(!err.to_string().contains("focus"), "focus moved");
+                for i in detached.iter().rev() {
+                    let live = self.windows()?;
+                    guard(&live)?;
+                    if live.iter().any(|c| c.address == known[i] && c.floating) {
+                        self.place(&known[i], Placement::Float(false))?;
+                    }
+                }
+                let live = self.settle(ws)?;
+                guard(&live)?;
+                ensure!(
+                    detached
+                        .iter()
+                        .all(|i| live.iter().any(|c| c.address == known[i] && !c.floating)),
+                    "retained tile still floating"
+                );
+                Ok(())
+            })();
+            if let Err(reason) = recover {
+                anyhow::bail!(
+                    "partial restore: retained tile recovery unverified; {reason:#}; {err:#}"
+                );
+            }
+            return Err(err);
         }
         Ok(())
     }
