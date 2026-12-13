@@ -7,12 +7,11 @@ use freeze_thaw_core::{
     backend::Backend,
     matching::class_key,
     model::{Window, tracked},
-    store::{load, save},
 };
 use serde_json::{Value, json};
 use std::os::unix::fs::PermissionsExt;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     env,
     ffi::{OsStr, OsString},
     fs,
@@ -34,12 +33,6 @@ pub(crate) fn proc(pid: u32, name: &str) -> PathBuf {
 fn text(p: &Path) -> String {
     fs::read_to_string(p).unwrap_or_default()
 }
-fn children(pid: u32) -> Vec<u32> {
-    text(&proc(pid, &format!("task/{pid}/children")))
-        .split_whitespace()
-        .filter_map(|s| s.parse().ok())
-        .collect()
-}
 fn comm(pid: u32) -> String {
     text(&proc(pid, "comm")).trim().into()
 }
@@ -60,49 +53,10 @@ pub(crate) fn normalize_argv(args: Vec<String>) -> Vec<String> {
         args
     }
 }
-fn agy(pid: u32) -> Option<String> {
-    fs::read_dir(proc(pid, "fd"))
-        .ok()?
-        .flatten()
-        .filter_map(|e| fs::read_link(e.path()).ok())
-        .find_map(|p| {
-            let s = p
-                .to_str()?
-                .rsplit_once("/antigravity-cli/presence/")?
-                .1
-                .strip_suffix(".lock")?;
-            (s.len() == 36 && s.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-'))
-                .then(|| s.to_owned())
-        })
-}
-fn hermes(title: &str) -> Option<String> {
-    let (_, title) = title.split_once(char::is_whitespace)?;
-    let (title, _) = title.split_once(" ·")?;
-    let title = title.trim().trim_end_matches('…');
-    let title = title.replace('\'', "''");
-    let prefix = title.replace(['%', '_'], "");
-    if prefix.is_empty() {
-        return None;
-    }
-    // The exact title uses Hermes' title index. The fallback only searches a
-    // bounded recent set and the first 32 indexed messages of each session.
-    let sql = format!(
-        "SELECT coalesce(
-          (SELECT id FROM sessions WHERE title = '{title}' ORDER BY started_at DESC LIMIT 1),
-          (WITH recent AS MATERIALIZED (SELECT id,title,started_at FROM sessions ORDER BY started_at DESC LIMIT 128),
-                matched AS (SELECT r.id, r.started_at, CASE WHEN r.title LIKE '{prefix}%' THEN 0 ELSE 1 END AS rank
-                 FROM recent r WHERE r.title LIKE '{prefix}%' OR
-                  (SELECT content FROM (SELECT content,role FROM messages WHERE session_id=r.id ORDER BY id LIMIT 32)
-                   WHERE role='user' LIMIT 1) LIKE '{prefix}%')
-           SELECT id FROM matched ORDER BY rank,started_at DESC LIMIT 1));"
-    );
-    readonly_sqlite(&home().join(".hermes/state.db"), &sql)
-        .ok()
-        .flatten()
-        .filter(|sid| {
-            sid.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
-        })
+mod agents;
+#[allow(dead_code)]
+pub(crate) fn agent_outcome(saved: &Window, live: &Window) -> Option<String> {
+    agents::check(saved, live)
 }
 pub(crate) fn parent_pid(pid: u32) -> Option<u32> {
     text(&proc(pid, "stat"))
@@ -166,16 +120,13 @@ pub(crate) fn proc_key(pid: u32) -> String {
     let boot = text(Path::new("/proc/sys/kernel/random/boot_id"));
     format!("{}:{pid}:{start}", boot.trim())
 }
-pub(crate) fn capture(h: &Hyprland, state: &Path, scope: &[i32]) -> Result<Vec<Window>> {
+pub(crate) fn capture(h: &Hyprland, _state: &Path, scope: &[i32]) -> Result<Vec<Window>> {
     let monitors = h.monitors()?;
     let mut wins: Vec<_> = h
         .windows()?
         .into_iter()
         .filter(|w| tracked(w) && (scope.is_empty() || scope.contains(&w.workspace)))
         .collect();
-    let cache_path = state.join("sessions-cache.json");
-    let mut cache: HashMap<String, String> = load(&cache_path).unwrap_or_default();
-    let mut seen = HashSet::new();
     for w in &mut wins {
         w.monitor_name = monitors
             .iter()
@@ -189,61 +140,7 @@ pub(crate) fn capture(h: &Hyprland, state: &Path, scope: &[i32]) -> Result<Vec<W
             w.cmd = Some(argv(w.pid));
             continue;
         }
-        let shell = children(w.pid)
-            .into_iter()
-            .find(|&p| matches!(comm(p).as_str(), "bash" | "sh" | "zsh" | "fish"));
-        let mut cwd = home();
-        if let Some(pid) = shell {
-            cwd = fs::read_link(proc(pid, "cwd")).unwrap_or(cwd);
-            let k = proc_key(pid)
-                .split_once(':')
-                .map_or_else(|| pid.to_string(), |(_, key)| key.into());
-            seen.insert(k.clone());
-            if let Some(child) = children(pid).first().copied() {
-                let kind = comm(child);
-                if matches!(kind.as_str(), "agy" | "hermes") {
-                    let args = argv(child);
-                    let known = shlex::try_join(args.iter().map(String::as_str))
-                        .ok()
-                        .filter(|cmd| {
-                            resume_fields(cmd).is_some_and(|(agent, _, _)| agent == kind)
-                        });
-                    w.shell_cmd = Some(if let Some(cmd) = known {
-                        cache.insert(k, cmd.clone());
-                        cmd
-                    } else if let Some(id) = if kind == "agy" {
-                        agy(child)
-                    } else {
-                        hermes(&w.title)
-                    } {
-                        let cmd = shlex::try_join([kind.as_str(), "--resume", id.as_str()])
-                            .unwrap_or_default();
-                        cache.insert(k, cmd.clone());
-                        cmd
-                    } else {
-                        cache
-                            .get(&k)
-                            .cloned()
-                            .filter(|c| c.starts_with(&format!("{kind} ")))
-                            .unwrap_or(kind)
-                    });
-                } else {
-                    // Quote, never space-join: restore re-parses this with a
-                    // shell. Whether it is re-run at all is decided at restore.
-                    let a = argv(child);
-                    if !a.is_empty() {
-                        w.shell_cmd = shlex::try_join(a.iter().map(String::as_str)).ok();
-                    }
-                }
-            }
-        }
-        w.cwd = Some(cwd.to_string_lossy().into_owned());
-    }
-    if scope.is_empty() {
-        cache.retain(|k, _| seen.contains(k));
-    }
-    if !cache.is_empty() || cache_path.exists() {
-        save(&cache_path, &cache)?;
+        agents::capture(w);
     }
     browsers::capture_browser_tabs(&mut wins);
     Ok(wins)
@@ -393,6 +290,9 @@ pub(crate) fn executable(s: &str) -> bool {
 /// own at the next login. Only interactive programs that are safe to start
 /// again are re-run, and agents only to resume a session, never with a prompt.
 pub(crate) fn restart_command(cmd: &str) -> Option<String> {
+    if cmd.starts_with("ft-session-v1:") {
+        return agents::restart(cmd);
+    }
     let args = shlex::split(cmd)?;
     let program = Path::new(args.first()?).file_name()?.to_str()?;
     let rest = &args[1..];
@@ -406,9 +306,7 @@ pub(crate) fn restart_command(cmd: &str) -> Option<String> {
         // `ssh host` only: `ssh host command` would run the command again.
         "ssh" => ssh_positionals(rest) == 1,
         "tmux" => tmux_restartable(rest),
-        "hermes" => agent_resumes(rest, &["--resume"], true),
-        "agy" => agent_resumes(rest, &["--resume", "--conversation", "-r"], false),
-        "claude" | "maki" => claude_resumes(rest),
+        "claude" => claude_resumes(rest),
         "codex" => {
             rest.is_empty() || matches!(rest, [sub, id] if sub == "resume" && !id.is_empty())
         }
@@ -494,44 +392,6 @@ fn tmux_restartable(args: &[String]) -> bool {
         }
     }
     named
-}
-/// hermes/agy: bare, or resuming one session (hermes optionally with a
-/// profile). Any other token (a subcommand, a prompt, `--yolo`) is rejected.
-fn agent_resumes(args: &[String], resume: &[&str], profile: bool) -> bool {
-    let mut it = args.iter();
-    let mut resumed = false;
-    let mut profiled = false;
-    let value = |v: Option<&String>| v.is_some_and(|v| !v.is_empty() && !v.starts_with('-'));
-    while let Some(a) = it.next() {
-        let a = a.as_str();
-        if let Some((key, v)) = a.split_once('=') {
-            let ok = if resume.contains(&key) && !resumed {
-                resumed = true;
-                true
-            } else if profile && key == "--profile" && !profiled {
-                profiled = true;
-                true
-            } else {
-                false
-            };
-            if !ok || v.is_empty() || v.starts_with('-') {
-                return false;
-            }
-        } else if resume.contains(&a) && !resumed {
-            resumed = true;
-            if !value(it.next()) {
-                return false;
-            }
-        } else if profile && matches!(a, "-p" | "--profile") && !profiled {
-            profiled = true;
-            if !value(it.next()) {
-                return false;
-            }
-        } else {
-            return false;
-        }
-    }
-    resumed || !profiled
 }
 fn claude_resumes(args: &[String]) -> bool {
     let mut it = args.iter();
@@ -688,7 +548,13 @@ fn readonly_sqlite(db: &Path, sql: &str) -> Result<Option<String>> {
     Ok((!output.is_empty()).then_some(output))
 }
 pub(crate) fn resume_info(cmd: &str) -> Option<Value> {
+    if let Some(info) = agents::info(cmd) {
+        return Some(info);
+    }
     let (agent, id, profile) = resume_fields(cmd)?;
+    if profile.as_deref().is_some_and(|p| !agents::token(p)) || !agents::token(&id) {
+        return None;
+    }
     let found = if agent == "hermes" {
         let base = match profile.as_deref() {
             Some(p) if p != "default" => home().join(".hermes/profiles").join(p),
@@ -787,21 +653,6 @@ mod tests {
             ),
             ("vim notes.md", "vim notes.md"),
             ("less /var/log/x", "less /var/log/x"),
-            ("maki", "maki"),
-            ("maki --resume abc", "maki --resume abc"),
-            ("maki -c", "maki -c"),
-            ("hermes --resume=s1", "hermes '--resume=s1'"),
-            (
-                "hermes --profile=sandbox --resume s1",
-                "hermes '--profile=sandbox' --resume s1",
-            ),
-            ("agy --conversation x", "agy --conversation x"),
-            ("hermes", "hermes"),
-            (
-                "hermes -p sandbox --resume 's 1'",
-                "hermes -p sandbox --resume 's 1'",
-            ),
-            ("agy --resume abc", "agy --resume abc"),
             ("claude", "claude"),
             ("claude --resume abc", "claude --resume abc"),
             ("claude -c", "claude -c"),
@@ -838,6 +689,14 @@ mod tests {
             "top -b -n 1",
             "htop -d 10",
             "less +F log",
+            "maki",
+            "maki -c",
+            "maki --resume abc",
+            "hermes",
+            "hermes --resume abc",
+            "agy --resume abc",
+            "agyapi --resume abc",
+            "pi --session abc",
             "maki 'refactor it'",
             "maki -p hi",
             "maki session list",

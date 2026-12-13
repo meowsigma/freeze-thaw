@@ -1,0 +1,586 @@
+use super::*;
+use serde::{Deserialize, Serialize};
+use std::{
+    io::Read,
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
+};
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+enum Agent {
+    Hermes,
+    Agy,
+    AgyApi,
+    Maki,
+    Pi,
+}
+impl Agent {
+    fn named(s: &str) -> Option<Self> {
+        Some(match s {
+            "hermes" => Self::Hermes,
+            "agy" => Self::Agy,
+            "agyapi" => Self::AgyApi,
+            "maki" => Self::Maki,
+            "pi" => Self::Pi,
+            _ => return None,
+        })
+    }
+}
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct Session {
+    agent: Agent,
+    id: String,
+    store: PathBuf,
+    profile: Option<String>,
+    file: Option<PathBuf>,
+}
+#[derive(Serialize, Deserialize)]
+struct Slot {
+    terminal: String,
+    process: String,
+    tty: i64,
+    cwd: PathBuf,
+    agent: Agent,
+    session: Option<Session>,
+    confidence: String,
+}
+
+pub(super) fn token(s: &str) -> bool {
+    s.len() <= 128
+        && s.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+        && s.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+}
+fn uuid(s: &str) -> bool {
+    s.len() == 36
+        && s.bytes().enumerate().all(|(i, c)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                c == b'-'
+            } else {
+                c.is_ascii_hexdigit()
+            }
+        })
+}
+fn maki_store() -> PathBuf {
+    env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| home().join(".local/state"))
+        .join("maki")
+}
+impl Session {
+    fn valid(&self) -> bool {
+        if !token(&self.id) || !self.store.is_absolute() {
+            return false;
+        }
+        if self.agent != Agent::Hermes && self.profile.is_some() {
+            return false;
+        }
+        match self.agent {
+            Agent::Hermes => {
+                self.file.is_none()
+                    && self.profile.as_deref().is_some_and(|p| {
+                        token(p)
+                            && self.store
+                                == if p == "default" {
+                                    home().join(".hermes")
+                                } else {
+                                    home().join(".hermes/profiles").join(p)
+                                }
+                    })
+            }
+            Agent::Agy | Agent::AgyApi => {
+                self.file.is_none()
+                    && uuid(&self.id)
+                    && self.store == home().join(".gemini/antigravity-cli")
+            }
+            Agent::Maki | Agent::Pi => {
+                self.store
+                    == if self.agent == Agent::Pi {
+                        home().join(".pi/agent/sessions")
+                    } else {
+                        maki_store()
+                    }
+                    && self.file.as_ref().is_some_and(|p| {
+                        p.starts_with(&self.store)
+                            && !p
+                                .components()
+                                .any(|c| matches!(c, std::path::Component::ParentDir))
+                            && (self.agent != Agent::Pi
+                                || (uuid(&self.id)
+                                    && p.file_name().and_then(OsStr::to_str).is_some_and(|n| {
+                                        n.ends_with(&format!("_{}.jsonl", self.id))
+                                    })))
+                    })
+            }
+        }
+    }
+    fn durable(&self) -> bool {
+        if !self.valid() {
+            return false;
+        }
+        match self.agent {
+            Agent::Hermes => {
+                readonly_sqlite(
+                    &self.store.join("state.db"),
+                    &format!("SELECT 1 FROM sessions WHERE id = '{}' LIMIT 1", self.id),
+                )
+                .ok()
+                .flatten()
+                .as_deref()
+                    == Some("1")
+            }
+            Agent::Agy | Agent::AgyApi => self
+                .store
+                .join(format!("conversations/{}.db", self.id))
+                .is_file(),
+            _ => self
+                .file
+                .as_ref()
+                .is_some_and(|p| p.is_file() && p.canonicalize().is_ok_and(|actual| actual == *p)),
+        }
+    }
+    fn command(&self) -> Option<String> {
+        if !self.valid() {
+            return None;
+        }
+        let args = match self.agent {
+            Agent::Hermes => vec![
+                "hermes",
+                "--profile",
+                self.profile.as_deref()?,
+                "--resume",
+                &self.id,
+            ],
+            Agent::Maki => vec!["maki", "--resume", &self.id],
+            Agent::Pi => vec!["pi", "--session", self.file.as_ref()?.to_str()?],
+            Agent::Agy => vec!["agy", "--resume", &self.id],
+            Agent::AgyApi => vec!["agyapi", "--resume", &self.id],
+        };
+        let cmd = shlex::try_join(args).ok()?;
+        let cmd = match self.agent {
+            Agent::Agy => format!("FT_AGY_MODE=agy {cmd}"),
+            Agent::AgyApi => format!("FT_AGY_MODE=agyapi {cmd}"),
+            _ => cmd,
+        };
+        Some(format!("{cmd} || export FT_RESUME_FAILED=1"))
+    }
+}
+// plan.rs only passes shell_cmd to restart_command. Keep the selection typed
+// across this boundary; never evaluate the marker or accept historical guesses.
+const PREFIX: &str = "ft-session-v1:";
+fn decode(cmd: &str) -> Option<Session> {
+    serde_json::from_str(cmd.strip_prefix(PREFIX)?).ok()
+}
+pub(super) fn restart(cmd: &str) -> Option<String> {
+    let session = decode(cmd)?;
+    if !session.durable() {
+        return None;
+    }
+    session.command()
+}
+pub(super) fn info(cmd: &str) -> Option<Value> {
+    let s = decode(cmd)?;
+    Some(json!({"agent":s.agent,"found":s.durable()}))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Process {
+    pid: u32,
+    parent: u32,
+    group: u32,
+    tty: i64,
+    foreground: u32,
+    start: u64,
+}
+fn parse(pid: u32, stat: &str) -> Option<Process> {
+    let f: Vec<_> = stat.rsplit_once(')')?.1.split_whitespace().collect();
+    Some(Process {
+        pid,
+        parent: f.get(1)?.parse().ok()?,
+        group: f.get(2)?.parse().ok()?,
+        tty: f.get(4)?.parse().ok()?,
+        foreground: f.get(5)?.parse().unwrap_or(0),
+        start: f.get(19)?.parse().ok()?,
+    })
+}
+fn uid() -> u32 {
+    // SAFETY: geteuid has no preconditions.
+    unsafe { libc::geteuid() }
+}
+fn process(pid: u32) -> Option<Process> {
+    if fs::metadata(proc(pid, ".")).ok()?.uid() != uid() {
+        return None;
+    }
+    parse(pid, &text(&proc(pid, "stat")))
+}
+fn foreground(root: u32) -> Option<Vec<Process>> {
+    let terminal = process(root)?;
+    let mut queue = vec![terminal.clone()];
+    let mut active = vec![];
+    let mut tty = None;
+    let mut budget = 256usize;
+    while let Some(parent) = queue.pop() {
+        for task in fs::read_dir(proc(parent.pid, "task")).ok()? {
+            budget = budget.checked_sub(1)?;
+            for child in fs::read_to_string(task.ok()?.path().join("children"))
+                .ok()?
+                .split_whitespace()
+            {
+                budget = budget.checked_sub(1)?;
+                let Some(p) = process(child.parse().ok()?) else {
+                    continue;
+                };
+                if p.parent != parent.pid || p.start < parent.start {
+                    continue;
+                }
+                if p.tty != 0 && p.group == p.foreground && p.group != 0 {
+                    if tty
+                        .replace((p.tty, p.group))
+                        .is_some_and(|t| t != (p.tty, p.group))
+                    {
+                        return None;
+                    }
+                    active.push(p.clone());
+                }
+                queue.push(p);
+            }
+        }
+        if process(parent.pid)? != parent {
+            return None;
+        }
+    }
+    (process(root)? == terminal).then_some(active)
+}
+fn identify(name: &str, args: &[String]) -> Option<Agent> {
+    let base = |i: usize| Path::new(args.get(i)?).file_name()?.to_str();
+    let app = match base(0)? {
+        "node" | "bun" | "python" | "python3" => base(1)?,
+        a => a,
+    };
+    Agent::named(app).or_else(|| Agent::named(name))
+}
+fn mode(pid: u32, key: &str) -> Option<String> {
+    let mut bytes = Vec::new();
+    fs::File::open(proc(pid, "environ"))
+        .ok()?
+        .take(131073)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() > 131072 {
+        return None;
+    }
+    let mut values = bytes
+        .split(|b| *b == 0)
+        .filter_map(|v| v.strip_prefix(key.as_bytes()));
+    let value = std::str::from_utf8(values.next()?).ok()?;
+    (values.next().is_none() && token(value)).then(|| value.to_owned())
+}
+fn presence(pid: u32, agent: Agent) -> Option<Session> {
+    let store = home().join(".gemini/antigravity-cli");
+    let mut id = None;
+    for (i, entry) in fs::read_dir(proc(pid, "fd")).ok()?.enumerate() {
+        if i >= 1024 {
+            return None;
+        }
+        let entry = entry.ok()?;
+        let path = fs::read_link(entry.path()).ok()?;
+        if path.parent() != Some(store.join("presence").as_path()) {
+            continue;
+        }
+        let value = path.file_name()?.to_str()?.strip_suffix(".lock")?;
+        if !uuid(value) || id.is_some() {
+            return None;
+        }
+        let data = text(&proc(pid, "fdinfo").join(entry.file_name()));
+        if !data
+            .lines()
+            .any(|l| l.starts_with("lock:") && l.split_whitespace().any(|s| s == "WRITE"))
+        {
+            return None;
+        }
+        id = Some(value.to_owned());
+    }
+    Some(Session {
+        agent,
+        id: id?,
+        store,
+        profile: None,
+        file: None,
+    })
+}
+// Opt-in trusted publisher: atomically publish a 0600 Session JSON only
+// after attachment and persistence; unlink BEFORE changing session or store.
+// No titles, terminal output, newest files or inherited resume argv are proof.
+fn receipt(key: &str, agent: Agent) -> Option<Session> {
+    let dir = PathBuf::from(env::var_os("XDG_RUNTIME_DIR")?).join("freeze-thaw");
+    if !dir.is_absolute() {
+        return None;
+    }
+    let path = dir.join(format!("{key}.json"));
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    let m = file.metadata().ok()?;
+    if m.uid() != uid() || !m.is_file() || m.mode() & 0o077 != 0 || m.len() > 4096 {
+        return None;
+    }
+    let s: Session = serde_json::from_reader(file.take(4097)).ok()?;
+    (s.agent == agent).then_some(s)
+}
+
+fn observe(w: &mut Window) -> Option<()> {
+    let terminal = valid_proc_key(w.pid)?;
+    let active = foreground(w.pid)?;
+    // Preserve the foreground directory even when a pipeline or nested
+    // agent prevents identifying a unique command.
+    if let Some(leader) = active.iter().find(|p| p.pid == p.group)
+        && let Ok(path) = fs::read_link(proc(leader.pid, "cwd"))
+        && let Some(path) = path.to_str()
+    {
+        w.cwd = Some(path.into());
+    }
+    let mut agents = active
+        .iter()
+        .filter_map(|p| identify(&comm(p.pid), &argv(p.pid)).map(|a| (p, a)));
+    let Some((p, mut agent)) = agents.next() else {
+        let [p] = active.as_slice() else { return None };
+        w.cwd = fs::read_link(proc(p.pid, "cwd"))
+            .ok()?
+            .into_os_string()
+            .into_string()
+            .ok();
+        if matches!(comm(p.pid).as_str(), "bash" | "sh" | "fish" | "zsh") {
+            if mode(p.pid, "FT_RESUME_FAILED=").as_deref() == Some("1") {
+                w.extra.insert("agent_failed".into(), json!(true));
+            }
+        } else {
+            let cmd = shlex::try_join(argv(p.pid).iter().map(String::as_str)).ok()?;
+            w.shell_cmd = restart_command(&cmd);
+        }
+        return Some(());
+    };
+    if agents.next().is_some() {
+        return None;
+    }
+    let process = valid_proc_key(p.pid)?;
+    let cwd = fs::read_link(proc(p.pid, "cwd")).ok()?;
+    let mut session = match agent {
+        Agent::Agy | Agent::AgyApi => match mode(p.pid, "FT_AGY_MODE=").as_deref() {
+            Some("agy") if agent == Agent::Agy => presence(p.pid, agent),
+            Some("agyapi") => {
+                agent = Agent::AgyApi;
+                presence(p.pid, agent)
+            }
+            _ => None,
+        },
+        _ => receipt(&process, agent),
+    }
+    .filter(Session::durable);
+    // A session can switch without exec or a PID change while the backing
+    // store is being checked. Require the same binding on both sides.
+    if session.is_some() {
+        let current = match agent {
+            Agent::Agy | Agent::AgyApi => presence(p.pid, agent),
+            _ => receipt(&process, agent),
+        };
+        if current != session {
+            session = None;
+        }
+    }
+    if foreground(w.pid)? != active
+        || valid_proc_key(w.pid)? != terminal
+        || valid_proc_key(p.pid)? != process
+    {
+        return None;
+    }
+    w.cwd = Some(cwd.to_str()?.into());
+    let confidence = if let Some(s) = &session {
+        w.shell_cmd = Some(format!("{PREFIX}{}", serde_json::to_string(s).ok()?));
+        "verified"
+    } else {
+        w.shell_cmd = Some(serde_json::to_value(agent).ok()?.as_str()?.into());
+        "directory_only"
+    };
+    let slot = Slot {
+        terminal,
+        process,
+        tty: p.tty,
+        cwd,
+        agent,
+        session,
+        confidence: confidence.into(),
+    };
+    w.extra.insert("agent_slot".into(), json!(slot));
+    Some(())
+}
+pub(super) fn capture(w: &mut Window) {
+    w.shell_cmd = None;
+    w.cwd = Some(home().display().to_string());
+    if let Some(key) = valid_proc_key(w.pid) {
+        w.extra.insert("proc_identity".into(), json!(key));
+    }
+    observe(w);
+}
+fn outcome(expected: &Session, actual: Option<&Slot>, failed: bool) -> &'static str {
+    match actual {
+        Some(s) if s.session.as_ref() == Some(expected) && s.agent == expected.agent => "verified",
+        Some(s) if s.session.is_some() || s.agent != expected.agent => "failed",
+        None if failed => "failed",
+        _ => "unverified",
+    }
+}
+pub(super) fn check(saved: &Window, live: &Window) -> Option<String> {
+    if saved.class != "foot" {
+        return None;
+    }
+    let cmd = saved.shell_cmd.as_deref().unwrap_or_default();
+    let Some(expected) = decode(cmd).filter(Session::valid) else {
+        let legacy = shlex::split(cmd).and_then(|a| identify("", &a)).is_some();
+        return (legacy || cmd.starts_with(PREFIX) || saved.extra.contains_key("agent_slot"))
+            .then(|| "directory_only".into());
+    };
+    if live.class != "foot" {
+        return Some("failed".into());
+    }
+    if live
+        .extra
+        .get("proc_identity")
+        .and_then(Value::as_str)
+        .is_some_and(|key| valid_proc_key(live.pid).as_deref() != Some(key))
+    {
+        return Some("failed".into());
+    }
+    let mut observed = Window {
+        pid: live.pid,
+        ..Window::default()
+    };
+    observe(&mut observed);
+    let actual: Option<Slot> = observed
+        .extra
+        .remove("agent_slot")
+        .and_then(|v| serde_json::from_value(v).ok());
+    if actual.is_none() && !observed.extra.contains_key("agent_failed") && !expected.durable() {
+        return Some("directory_only".into());
+    }
+    Some(
+        outcome(
+            &expected,
+            actual.as_ref(),
+            observed.extra.contains_key("agent_failed"),
+        )
+        .into(),
+    )
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn agy() -> Session {
+        Session {
+            agent: Agent::Agy,
+            id: "12345678-abcd-abcd-abcd-123456789012".into(),
+            store: home().join(".gemini/antigravity-cli"),
+            profile: None,
+            file: None,
+        }
+    }
+    #[test]
+    fn stat_uses_foreground_group_not_parent() {
+        let p = parse(
+            42,
+            "42 (a ) b) S 11 42 11 34816 99 0 0 0 0 0 0 0 0 0 0 0 0 0 567",
+        )
+        .unwrap();
+        assert_eq!(
+            (p.parent, p.group, p.tty, p.foreground, p.start),
+            (11, 42, 34816, 99, 567)
+        );
+        assert_eq!(
+            identify("node", &["node".into(), "/bin/pi".into()]),
+            Some(Agent::Pi)
+        );
+        assert_eq!(
+            identify("bash", &["bash".into(), "-c".into(), "maki".into()]),
+            None
+        );
+    }
+    #[test]
+    fn legacy_sessions_never_select_latest_or_guess_mode() {
+        for cmd in [
+            "maki",
+            "maki -c",
+            "pi --continue",
+            "hermes --resume guessed",
+            "agy --resume legacy",
+            "agyapi",
+        ] {
+            let saved = Window {
+                class: "foot".into(),
+                shell_cmd: Some(cmd.into()),
+                ..Window::default()
+            };
+            assert_eq!(
+                check(&saved, &Window::default()).as_deref(),
+                Some("directory_only")
+            );
+            assert!(restart_command(cmd).is_none());
+        }
+        assert!(check(&Window::default(), &Window::default()).is_none());
+    }
+    #[test]
+    fn mode_is_part_of_attachment() {
+        let mut slot = Slot {
+            terminal: "t".into(),
+            process: "p".into(),
+            tty: 1,
+            cwd: home(),
+            agent: Agent::Agy,
+            session: Some(agy()),
+            confidence: "verified".into(),
+        };
+        assert_eq!(outcome(&agy(), Some(&slot), false), "verified");
+        slot.agent = Agent::AgyApi;
+        assert_eq!(outcome(&agy(), Some(&slot), false), "failed");
+        assert_eq!(outcome(&agy(), None, false), "unverified");
+        assert_eq!(outcome(&agy(), None, true), "failed");
+    }
+    #[test]
+    fn reject_injection_and_cross_store() {
+        let mut s = agy();
+        assert!(
+            s.command()
+                .unwrap()
+                .starts_with("FT_AGY_MODE=agy agy --resume ")
+        );
+        s.agent = Agent::AgyApi;
+        assert!(
+            s.command()
+                .unwrap()
+                .starts_with("FT_AGY_MODE=agyapi agyapi --resume ")
+        );
+        s.id = "--continue".into();
+        assert!(s.command().is_none());
+        s.agent = Agent::Hermes;
+        s.profile = Some("../x".into());
+        s.id = "s1".into();
+        assert!(s.command().is_none());
+        s.profile = Some("default".into());
+        s.store = home().join(".hermes");
+        assert!(s.command().is_some());
+        s.agent = Agent::Maki;
+        s.profile = None;
+        s.store = maki_store();
+        s.file = Some(maki_store().join("../escape"));
+        assert!(s.command().is_none());
+        s.file = Some(maki_store().join("sessions/s1"));
+        assert!(s.command().is_some());
+        s.agent = Agent::Pi;
+        s.store = home().join(".pi/agent/sessions");
+        s.id = agy().id;
+        s.file = Some(s.store.join(format!("dir/time_{}.jsonl", s.id)));
+        assert!(s.command().is_some());
+    }
+}
