@@ -69,6 +69,8 @@ CI checks the ad-hoc code signature and stable identifier `com.meowsigma.freeze-
 
 ## Quick start (all supported platforms)
 
+On Hyprland, older snapshots may lack reliable session or tab information. See [terminal recovery](examples/agents/README.md) for explicit legacy session selection. `FT_RECOVER_BROWSER_SESSION=1 freeze-thaw thaw --dry-run` previews optional cold-start recovery. Using the same setting on thaw can open the browser profile’s entire last session, including unrelated windows. Duplicate titles alone cannot determine placement. No blank fallback is launched.
+
 **Only restore snapshots you trust.** `thaw` can execute commands or arguments recorded in the snapshot. Snapshots and previews can contain private titles, paths, URLs, or session information; don’t post them publicly.
 
 ```sh

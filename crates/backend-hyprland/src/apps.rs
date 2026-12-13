@@ -54,6 +54,7 @@ pub(crate) fn normalize_argv(args: Vec<String>) -> Vec<String> {
     }
 }
 mod agents;
+pub(crate) use agents::upgrade_legacy;
 #[allow(dead_code)]
 pub(crate) fn identify_agent(w: &mut Window) {
     agents::capture(w);

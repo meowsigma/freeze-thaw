@@ -490,6 +490,117 @@ fn hermes_lease(active: &[Process]) -> Option<Session> {
         file: None,
     })
 }
+// Only the exact forms emitted by old captures. Never replay the raw text.
+fn legacy(cmd: &str) -> Option<Session> {
+    let (program, id) = cmd.split_once(" --resume ")?;
+    let agent = Agent::named(program)?;
+    let (store, profile) = match agent {
+        Agent::Hermes => (home().join(".hermes"), Some("default".into())),
+        Agent::Agy | Agent::AgyApi => (home().join(".gemini/antigravity-cli"), None),
+        _ => return None,
+    };
+    let s = Session {
+        agent,
+        id: id.into(),
+        store,
+        profile,
+        file: None,
+    };
+    s.valid().then_some(s)
+}
+pub(crate) fn upgrade_legacy(w: &mut Window, live: &[Window]) {
+    if w.class != "foot"
+        || w.extra.contains_key("agent_slot")
+        || w.extra.contains_key("foreground_unknown")
+    {
+        return;
+    }
+    let Some(mut s) = w
+        .shell_cmd
+        .as_deref()
+        .and_then(legacy)
+        .filter(Session::durable)
+    else {
+        return;
+    };
+    // Disk existence alone cannot confirm an old title/cache-derived ID.
+    // Accept a unique live binding or an explicit per-session selection.
+    let mut bound = live.iter().filter_map(|v| {
+        let slot = v.extra.get("agent_slot")?;
+        if slot["confidence"] != "verified" {
+            return None;
+        }
+        let current: Session = serde_json::from_value(slot.get("session")?.clone()).ok()?;
+        (current == s
+            || (s.agent == Agent::Agy
+                && current.agent == Agent::AgyApi
+                && current.id == s.id
+                && current.store == s.store
+                && current.valid()))
+        .then_some(current.agent)
+    });
+    if let Some(agent) = bound.next() {
+        if bound.next().is_some() {
+            return;
+        }
+        s.agent = agent;
+    } else {
+        let selections = env::var("FT_LEGACY_RESUME").unwrap_or_default();
+        let mut chosen = selections.split(',').filter_map(|item| {
+            let (name, id) = item.split_once(':')?;
+            let a = Agent::named(name)?;
+            (s.id == id && (a == s.agent || (s.agent == Agent::Agy && a == Agent::AgyApi)))
+                .then_some(a)
+        });
+        let Some(agent) = chosen.next() else { return };
+        if chosen.next().is_some() {
+            return;
+        }
+        s.agent = agent;
+    }
+    w.shell_cmd = Some(format!("{PREFIX}{}", json!(s)));
+    w.extra.insert(
+        "agent_slot".into(),
+        json!({"agent":s.agent,"session":s,"confidence":"legacy"}),
+    );
+}
+// Opt in only for installations where the agyapi wrapper sets this key.
+// Examine the key's presence, never serialize its value or use it for launch.
+fn agy_mode(bytes: &[u8], wrapper: bool) -> Option<Agent> {
+    if bytes.len() > 131072 || !bytes.ends_with(&[0]) {
+        return None;
+    }
+    let fields = |key: &'static [u8]| {
+        bytes
+            .split(|b| *b == 0)
+            .filter_map(move |v| v.strip_prefix(key))
+    };
+    let mut markers = fields(b"FT_AGY_MODE=");
+    match (markers.next(), markers.next()) {
+        (Some(b"agy"), None) => Some(Agent::Agy),
+        (Some(b"agyapi"), None) => Some(Agent::AgyApi),
+        (None, None) if wrapper => {
+            let mut keys = fields(b"GEMINI_API_KEY=");
+            match (keys.next(), keys.next()) {
+                (None, None) => Some(Agent::Agy),
+                (Some(v), None) if !v.is_empty() => Some(Agent::AgyApi),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+fn agy_binding(pid: u32) -> Option<Agent> {
+    let mut bytes = Vec::new();
+    fs::File::open(proc(pid, "environ"))
+        .ok()?
+        .take(131073)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    let wrapper = fs::read_to_string(home().join(".config/freeze-thaw/agy-mode"))
+        .is_ok_and(|v| v.trim() == "gemini-key-wrapper");
+    agy_mode(&bytes, wrapper)
+}
 fn observe(w: &mut Window) -> Option<()> {
     let terminal = valid_proc_key(w.pid)?;
     let active = foreground(w.pid)?;
@@ -546,9 +657,9 @@ fn observe(w: &mut Window) -> Option<()> {
     let process = valid_proc_key(p.pid)?;
     let cwd = fs::read_link(proc(p.pid, "cwd")).ok()?;
     let mut session = match agent {
-        Agent::Agy | Agent::AgyApi => match mode(p.pid, "FT_AGY_MODE=").as_deref() {
-            Some("agy") if agent == Agent::Agy => presence(p.pid, agent),
-            Some("agyapi") => {
+        Agent::Agy | Agent::AgyApi => match agy_binding(p.pid) {
+            Some(Agent::Agy) if agent == Agent::Agy => presence(p.pid, agent),
+            Some(Agent::AgyApi) => {
                 agent = Agent::AgyApi;
                 presence(p.pid, agent)
             }
@@ -562,7 +673,9 @@ fn observe(w: &mut Window) -> Option<()> {
     // store is being checked. Require the same binding on both sides.
     if session.is_some() {
         let current = match agent {
-            Agent::Agy | Agent::AgyApi => presence(p.pid, agent),
+            Agent::Agy | Agent::AgyApi => agy_binding(p.pid)
+                .filter(|a| *a == agent)
+                .and_then(|a| presence(p.pid, a)),
             Agent::Maki => maki_session(p.pid),
             _ => receipt(&process, agent),
         };
@@ -750,6 +863,32 @@ mod tests {
         );
         assert_eq!(
             identify("bash", &["bash".into(), "-c".into(), "maki".into()]),
+            None
+        );
+    }
+    #[test]
+    fn legacy_requires_exact_commands_and_wrapper_opt_in() {
+        let id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+        for name in ["agy", "agyapi", "hermes"] {
+            let cmd = format!("{name} --resume {id}");
+            assert_eq!(legacy(&cmd).unwrap().id, id);
+            for suffix in [";true", " chat", " --profile other", "\n", "/x"] {
+                assert!(legacy(&(cmd.clone() + suffix)).is_none());
+            }
+        }
+        assert!(legacy("agy --resume bad").is_none());
+        assert!(legacy("hermes --resume -x").is_none());
+        let key = b"GEMINI_API_KEY=fixture\0";
+        assert_eq!(agy_mode(key, false), None);
+        assert_eq!(agy_mode(key, true), Some(Agent::AgyApi));
+        assert_eq!(agy_mode(b"PATH=/bin\0", true), Some(Agent::Agy));
+        assert_eq!(
+            agy_mode(b"FT_AGY_MODE=agy\0GEMINI_API_KEY=fixture\0", true),
+            Some(Agent::Agy)
+        );
+        assert_eq!(agy_mode(b"FT_AGY_MODE=bad\0", true), None);
+        assert_eq!(
+            agy_mode(b"FT_AGY_MODE=agy\0FT_AGY_MODE=agyapi\0", true),
             None
         );
     }

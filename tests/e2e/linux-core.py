@@ -95,6 +95,44 @@ class LinuxCore(unittest.TestCase):
         self.assertEqual(len(self.preview()['windows']), 9)
         self.assertEqual(path.read_bytes(), original)
 
+    def test_legacy_cold_browser_recovery_never_requests_blank_windows(self):
+        (self.tools / 'chromium').symlink_to('/bin/false')
+        path = self.freeze(class_='chromium', cmd=['chromium'], browser_root=str(self.root / 'profile'),
+                           browser_profile='Default', title='Work - Chromium')
+        doc = json.loads(path.read_text())
+        doc['windows'] *= 4
+        path.write_text(json.dumps(doc))
+        self.env.pop('FT_RECOVER_BROWSER_SESSION', None)
+        self.assertTrue(all(r['action']=='cannot_relaunch' for r in self.preview()['windows']))
+        self.env['FT_RECOVER_BROWSER_SESSION'] = '1'
+        rows = self.preview()['windows']
+        self.assertEqual(len(rows), 4)
+        for row in rows:
+            self.assertEqual(row['action'], 'will_relaunch')
+            self.assertIn('--restore-last-session', row['launch']['startup_argv'])
+            self.assertNotIn('--new-window', row['launch']['argv'])
+            self.assertFalse(row['launch']['fallback_if_no_match'])
+
+    def test_legacy_agent_exact_store_and_argv(self):
+        for exe in ['foot', 'bash']:
+            (self.tools / exe).symlink_to('/bin/false')
+        sid = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'
+        store = self.root / '.gemini/antigravity-cli/conversations'
+        store.mkdir(parents=True)
+        for name in ['agy', 'agyapi']:
+            self.freeze(shell_cmd=f'{name} --resume {sid}')
+            db = store / (sid + '.db')
+            self.assertEqual(len(self.preview()['windows'][0]['launch']['argv']), 2)
+            db.touch()
+            self.env.pop('FT_LEGACY_RESUME', None)
+            self.assertEqual(len(self.preview()['windows'][0]['launch']['argv']), 2)
+            self.env['FT_LEGACY_RESUME'] = f'{name}:{sid}'
+            row = self.preview()['windows'][0]
+            self.assertIn(f'FT_AGY_MODE={name} {name} --resume {sid}', row['launch']['argv'][-1])
+            self.freeze(shell_cmd=f'{name} --resume {sid} --prompt bad')
+            self.assertEqual(len(self.preview()['windows'][0]['launch']['argv']), 2)
+            db.unlink()
+
     def test_legacy_browser_status_plan_and_login_agree(self):
         self.freeze(class_='brave-browser', cmd=['brave-browser', '--user-data-dir', str(self.root / 'other')])
         # These marker executables cannot launch a GUI. The offer is dismissed.

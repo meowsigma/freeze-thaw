@@ -243,6 +243,9 @@ fn only_confirmed_blank_tabs_are_restorable_and_order_matters() {
         w.extra.insert(k.into(), v);
     }
     assert!(!super::browsers::restorable(&w));
+    w.title = "New Tab - Chromium".into();
+    w.extra.insert("tab_titles".into(), json!(["New Tab"]));
+    assert!(!super::browsers::restorable(&w));
     w.extra.insert("tab_evidence".into(), json!("inferred"));
     assert!(!super::browsers::restorable(&w));
     w.extra.insert("tab_evidence".into(), json!("journal"));

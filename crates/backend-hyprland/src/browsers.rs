@@ -127,7 +127,13 @@ pub(crate) fn matching_inputs(
     const INSTANCE: &str = "hyprland_instance";
     add_saved_identities(saved);
     add_identities(live);
-    if saved.iter().any(|w| w.extra.contains_key("agent_slot")) {
+    if saved.iter().any(|w| {
+        w.extra.contains_key("agent_slot")
+            || (w.class == "foot"
+                && w.shell_cmd
+                    .as_deref()
+                    .is_some_and(|c| c.contains(" --resume ")))
+    }) {
         for w in live.iter_mut().filter(|w| w.class == "foot") {
             crate::apps::identify_agent(w);
         }
@@ -241,6 +247,34 @@ pub(crate) fn same_pages(live: Option<Vec<&str>>, want: &[&str]) -> bool {
         let want = pages(want);
         !want.is_empty() && pages(&l) == want
     })
+}
+// v0.1 stored the selected title and URL, but not the evidence tag.
+fn legacy_new_tab(w: &Window, pages: &[&str]) -> bool {
+    !w.extra.contains_key("tab_evidence")
+        && matches!(pages, ["chrome://newtab/" | "brave://newtab/"])
+        && meta(w, "browser_root").is_some()
+        && meta(w, "browser_profile").is_some()
+        && browser_title(&w.title) == "new tab"
+        && w.extra.get("active") == Some(&json!(0))
+        && w.extra.get("tab_titles") == Some(&json!(["New Tab"]))
+}
+pub(crate) fn startup_only(w: &Window) -> bool {
+    env::var("FT_RECOVER_BROWSER_SESSION").as_deref() == Ok("1") && recovery_candidate(w)
+}
+fn recovery_candidate(w: &Window) -> bool {
+    (!w.extra.contains_key("tabs") && distinguishable(&browser_title(&w.title))
+        || tabs(w).is_some_and(|pages| legacy_new_tab(w, &pages)))
+        && !w.extra.contains_key("tab_evidence")
+        && meta(w, "browser_root").is_some()
+        && meta(w, "browser_profile").is_some()
+        && w.cmd.as_ref().is_some_and(|args| {
+            !args.iter().any(|a| {
+                matches!(
+                    a.split('=').next(),
+                    Some("--incognito" | "--guest" | "--app" | "--app-id")
+                )
+            })
+        })
 }
 pub(crate) fn restorable(w: &Window) -> bool {
     tabs(w).is_some_and(|pages| {
@@ -373,14 +407,18 @@ impl BrowserGroup {
             let startup = prefs
                 .as_ref()
                 .and_then(|v| v["session"]["restore_on_startup"].as_i64());
-            let mode = if !members.iter().any(|i| tabs(&saved[*i]).is_some()) {
-                Mode::Legacy
-            } else if matches!(startup, Some(1 | 6)) {
+            let recover = members.iter().any(|i| startup_only(&saved[*i]));
+            let mode = if recover || matches!(startup, Some(1 | 6)) {
                 Mode::Startup
             } else {
                 Mode::Idle
             };
-            launch_args(&saved[members[0]], &profile, mode).map(|a| (mode, a))
+            launch_args(&saved[members[0]], &profile, mode).map(|mut a| {
+                if recover {
+                    a.push("--restore-last-session".into());
+                }
+                (mode, a)
+            })
         };
         Self {
             profile,
@@ -754,7 +792,10 @@ pub(crate) fn restore_browsers(
                     continue;
                 }
                 capture_browser_tabs(&mut windows);
-                for &i in &group.members {
+                // Claim exact tab sets before weaker legacy title matches.
+                let mut order = group.members.clone();
+                order.sort_by_key(|i| startup_only(&saved[*i]));
+                for i in order {
                     let want = &saved[i];
                     let title = browser_title(&want.title);
                     let subset = windows
@@ -772,7 +813,13 @@ pub(crate) fn restore_browsers(
                                     && same_pages(tabs(c), &wanted)
                                     && profile_matches(want, c)
                             }
-                            None => browser_title(&c.title) == title && distinguishable(&title),
+                            None => {
+                                startup_only(want)
+                                    && browser_title(&c.title) == title
+                                    && profile_matches(want, c)
+                                    && meta(c, "browser_root")
+                                        .is_some_and(|root| Path::new(root) == p.root)
+                            }
                         })
                         .cloned();
                     // Exact tab/profile/active matches are interchangeable. Legacy
@@ -780,7 +827,16 @@ pub(crate) fn restore_browsers(
                     let candidate = if tabs(want).is_some() {
                         subset.min_by(|a, b| a.address.cmp(&b.address))
                     } else {
-                        unique(subset)
+                        let count = group
+                            .members
+                            .iter()
+                            .filter(|j| {
+                                startup_only(&saved[**j])
+                                    && class_key(&saved[**j].class) == class_key(&want.class)
+                                    && browser_title(&saved[**j].title) == title
+                            })
+                            .count();
+                        if count == 1 { unique(subset) } else { None }
                     };
                     if let Some(c) = candidate {
                         owned.pick(&c.address);
@@ -798,6 +854,12 @@ pub(crate) fn restore_browsers(
                 continue;
             }
             let w = &saved[i];
+            if startup_only(w) {
+                log.push(format!(
+                    "saved#{i}: no matching browser startup window; no blank fallback"
+                ));
+                continue;
+            }
             keep_stage(h, stage)?;
             // Delayed startup can deliver another saved window while its sibling is being placed.
             let mut before = h.windows()?;

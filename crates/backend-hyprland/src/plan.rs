@@ -113,6 +113,12 @@ impl ThawPlan {
             snapshot.extra.get("hyprland_instance"),
             instance,
         );
+        for (w, m) in saved.iter_mut().zip(&mut matching) {
+            apps::upgrade_legacy(w, &baseline);
+            if let Some(slot) = w.extra.get("agent_slot") {
+                m.extra.insert("agent_slot".into(), slot.clone());
+            }
+        }
         let live: Vec<_> = baseline
             .iter()
             .enumerate()
@@ -163,7 +169,10 @@ impl ThawPlan {
             }
             let reason = if e.extra.contains_key("restore_pending") {
                 "a recent launch is still unconfirmed; retry after two minutes".into()
-            } else if profiles.contains_key(&n) && !browsers::restorable(e) {
+            } else if profiles.contains_key(&n)
+                && !browsers::restorable(e)
+                && !browsers::startup_only(e)
+            {
                 "browser has no confirmed restorable pages; not opening a blank substitute".into()
             } else if !launchable(e) {
                 "restore policy excludes this class".into()
@@ -182,7 +191,15 @@ impl ThawPlan {
                 }
             } else if let Some(profile) = profiles.get(&n) {
                 if let Some(p) = profile {
-                    match browsers::launch_args(e, p, Mode::Window) {
+                    match browsers::launch_args(
+                        e,
+                        p,
+                        if browsers::startup_only(e) {
+                            Mode::Startup
+                        } else {
+                            Mode::Window
+                        },
+                    ) {
                         Some(args) if apps::executable(&args[0]) => {
                             pending_browser
                                 .entry((p.root.clone(), p.name.clone()))
@@ -213,12 +230,33 @@ impl ThawPlan {
         let mut browsers = Vec::new();
         for members in pending_browser.into_values() {
             let p = profiles[&members[0]].clone().unwrap();
-            let group = BrowserGroup::new(&saved, p, members);
+            let mut group = BrowserGroup::new(&saved, p, members);
+            if group.bootstrap.is_none() {
+                group.members.retain(|i| {
+                    if !browsers::startup_only(&saved[*i]) {
+                        return true;
+                    }
+                    launches.remove(i);
+                    reasons.insert(
+                        *i,
+                        "no saved tabs; session recovery requires a cold browser start".into(),
+                    );
+                    false
+                });
+                if group.members.is_empty() {
+                    continue;
+                }
+            }
             if let Some((mode, argv)) = &group.bootstrap {
                 for i in &group.members {
                     let l = launches.get_mut(i).unwrap();
                     l.startup = Some((mode.name().into(), argv.clone()));
-                    l.fallback = Some(*mode != Mode::Idle);
+                    if browsers::startup_only(&saved[*i]) {
+                        l.argv = argv.clone();
+                        l.fallback = Some(false);
+                    } else {
+                        l.fallback = Some(*mode != Mode::Idle);
+                    }
                 }
             }
             browsers.push(group);
@@ -365,7 +403,11 @@ impl ThawPlan {
                     .collect();
                 row["browser"] = json!({"user_data_dir":profile.as_ref().map(|p| &p.root),"profile":profile.as_ref().map(|p| p.name.as_deref().unwrap_or("Default (implicit)")),"tab_count":urls.len(),"active_index":if urls.is_empty() { Value::Null } else { e.extra.get("active").cloned().unwrap_or(json!(0)) },"tabs":titles});
                 if urls.is_empty() {
-                    let warning = "no saved tabs: no blank substitute will be launched";
+                    let warning = if browsers::startup_only(e) {
+                        "no saved tabs: cold browser session recovery only; title-based placement is unverified"
+                    } else {
+                        "no saved tabs: no blank substitute will be launched"
+                    };
                     row["browser"]["warning"] = json!(warning);
                     warnings.push(format!("ws{} {}: {warning}", e.workspace, e.class));
                 }
@@ -385,7 +427,18 @@ impl ThawPlan {
                         session["id"].as_str().unwrap_or_default()
                     ));
                 }
-                if !apps::executable(agent) {
+                if session["found"] == true && row["launch"].get("command_not_rerun").is_some() {
+                    warnings.push(format!(
+                        "ws{} {agent}: old snapshot has no verified binding; directory only",
+                        e.workspace
+                    ));
+                }
+                if agent == "agyapi" && !apps::executable(agent) {
+                    warnings.push(format!(
+                        "ws{}: agyapi requires an interactive Bash function or executable",
+                        e.workspace
+                    ));
+                } else if !apps::executable(agent) {
                     warnings.push(format!("ws{} foot: missing binary: {agent}", e.workspace));
                 }
             }

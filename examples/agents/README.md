@@ -12,6 +12,13 @@ Look at `verification` in `last-thaw.json`, not just the count of reopened windo
   exports the marker to its child, forwards arguments, and selects your API provider.
   This marker distinguishes launch modes; it does not authenticate the provider.
   A matching held presence lock and conversation database are also required.
+  If only your `agyapi` wrapper sets `GEMINI_API_KEY`, you can opt into automatic
+  detection by putting `gemini-key-wrapper` in `~/.config/freeze-thaw/agy-mode`.
+  Explicit markers take priority. Do not enable this if the key is exported globally.
+  Older resume strings require a verified live binding or explicit selection:
+  `FT_LEGACY_RESUME=agyapi:UUID,hermes:ID freeze-thaw thaw --dry-run`.
+  Use the same selection for thaw only after checking the preview. Use `agy:`
+  for ordinary AGY; legacy Hermes uses the default profile. No latest-session guesses.
 - **Pi**: load `freeze-thaw.ts` as a trusted Pi extension (for example, in
   `~/.pi/agent/extensions/`). The first message must be persisted. Only regular
   session files in the default store qualify. Session change and shutdown clear the old receipt.
