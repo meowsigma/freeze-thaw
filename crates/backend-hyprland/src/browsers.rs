@@ -458,7 +458,6 @@ fn lock_pid(p: &Profile) -> Option<u32> {
 pub(crate) struct Launches {
     baseline: HashSet<String>,
     processes: HashMap<u32, String>,
-    shared: HashSet<u32>,
     picked: HashSet<String>,
     pub(crate) parked: HashSet<String>,
 }
@@ -467,19 +466,12 @@ impl Launches {
         Self {
             baseline: before.iter().map(|w| w.address.clone()).collect(),
             processes: HashMap::new(),
-            shared: HashSet::new(),
             picked: HashSet::new(),
             parked: HashSet::new(),
         }
     }
     fn browser_process(&mut self, pid: u32) {
-        self.shared.insert(pid);
         self.track(pid);
-    }
-    pub(crate) fn dedicated(&self, c: &Window) -> bool {
-        self.processes
-            .keys()
-            .any(|pid| !self.shared.contains(pid) && self.belongs_to(c, *pid))
     }
     pub(crate) fn track(&mut self, pid: u32) {
         if let Some(key) = valid_proc_key(pid) {

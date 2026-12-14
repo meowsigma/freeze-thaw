@@ -255,7 +255,7 @@ impl Hyprland {
             if let Ok(windows) = &observed {
                 for w in windows {
                     if (run.parked.contains_key(&w.address)
-                        || (w.workspace == run.stage && run.owned.dedicated(w)))
+                        || (w.workspace == run.stage && run.owned.owns(w)))
                         && let Some(value) = binding(w)
                     {
                         out.quarantine.push(value);
@@ -658,7 +658,7 @@ impl Hyprland {
         let pending: Vec<_> = current
             .iter()
             .filter(|w| {
-                run.owned.dedicated(w)
+                run.owned.owns(w)
                     && w.workspace == run.stage
                     && !run.parked.contains_key(&w.address)
             })
@@ -670,7 +670,7 @@ impl Hyprland {
         let occupied: Vec<_> = current
             .iter()
             .filter(|w| {
-                !run.owned.dedicated(w)
+                !run.owned.owns(w)
                     && run.parked.get(&w.address) != Some(&w.workspace)
                     && !run
                         .browsers
