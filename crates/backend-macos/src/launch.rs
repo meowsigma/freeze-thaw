@@ -107,24 +107,37 @@ pub(super) fn documents(bundle: &str, documents: &[&str]) -> Result<()> {
     Ok(())
 }
 
-/// Send one Chromium `--new-window` request to an existing profile process.
-/// `/usr/bin/open` preserves macOS single-instance semantics; Chromium routes
-/// each request to the running profile instead of starting a second instance.
-pub(super) fn browser_window(bundle: &str, args: &[String]) -> Result<()> {
+/// Send one Chromium `--new-window` request.
+/// When the browser is not yet running, `/usr/bin/open -a` starts it through
+/// Launch Services. Once it is already running, `/usr/bin/open -a --args`
+/// ignores `--args` on macOS and merely activates the app, so we invoke the
+/// verified bundle executable directly and let Chromium route `--new-window`
+/// to its running profile process.
+pub(super) fn browser_window(bundle: &str, exe: &str, args: &[String]) -> Result<()> {
     ensure!(
         args.iter().any(|argument| argument == "--new-window"),
         "browser launch is missing --new-window"
     );
-    Command::new("/usr/bin/open")
-        .arg("-a")
-        .arg(bundle)
-        .arg("--args")
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .context("could not ask macOS to open saved browser window")?;
+    if is_running(bundle)? {
+        Command::new(exe)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .context("could not send --new-window request to running browser")?;
+    } else {
+        Command::new("/usr/bin/open")
+            .arg("-a")
+            .arg(bundle)
+            .arg("--args")
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .context("could not ask macOS to open saved browser window")?;
+    }
     Ok(())
 }
 

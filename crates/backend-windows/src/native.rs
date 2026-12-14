@@ -653,7 +653,13 @@ impl Windows {
         );
         anyhow::ensure!(path.is_file(), "saved executable not found");
         let mut argv = vec![exe.clone()];
-        argv.extend(freeze_thaw_desktop::browser_args(w).unwrap_or_else(|| args.to_vec()));
+        if browser_root(exe).is_some() {
+            let browser = freeze_thaw_desktop::browser_args(w)
+                .context("skipped browser window without saved tab evidence")?;
+            argv.extend(browser);
+        } else {
+            argv.extend(args.iter().cloned());
+        }
         Ok(argv)
     }
     fn launch_planned(
@@ -667,6 +673,8 @@ impl Windows {
         Self::prevent_stdio_handle_inheritance()?;
         ensure_deadline(deadline, "launch")?;
         let exe = &argv[0];
+        let is_browser =
+            browser_root(exe).is_some() && argv[1..].iter().any(|arg| arg == "--new-window");
         let prior = self
             .windows_until(Some(deadline))?
             .into_iter()
@@ -691,22 +699,38 @@ impl Windows {
             deadline
         };
         let mut stable = None;
+        let mut handoff_ok = false;
         while Instant::now() < launch_deadline {
-            if child.try_wait()?.is_some() {
-                return Ok(None);
+            if !handoff_ok && let Some(status) = child.try_wait()? {
+                if !is_browser || !status.success() {
+                    return Ok(None);
+                }
+                // Chromium forwards `--new-window` to the running browser process
+                // and exits 0 immediately; keep polling for the new HWND.
+                handoff_ok = true;
             }
             let windows = self.windows_until(Some(launch_deadline))?;
-            let candidate = identity::launch_candidate(w, windows, child.id(), &prior, exe_key)
-                .map_err(anyhow::Error::msg)?;
+            let candidate =
+                identity::launch_candidate(w, windows, child.id(), &prior, is_browser, exe_key)
+                    .map_err(anyhow::Error::msg)?;
             if let Some(candidate) = candidate.filter(standard_launch_window) {
                 let (address, since) =
                     stable.get_or_insert_with(|| (candidate.address.clone(), Instant::now()));
                 if *address != candidate.address {
                     stable = Some((candidate.address.clone(), Instant::now()));
-                } else if since.elapsed() >= Duration::from_millis(300)
-                    && child.try_wait()?.is_none()
-                {
-                    return Ok(Some(candidate));
+                } else if since.elapsed() >= Duration::from_millis(300) {
+                    if is_browser {
+                        if !handoff_ok
+                            && let Some(status) = child.try_wait()?
+                            && !status.success()
+                        {
+                            return Ok(None);
+                        }
+                        return Ok(Some(candidate));
+                    }
+                    if child.try_wait()?.is_none() {
+                        return Ok(Some(candidate));
+                    }
                 }
             } else {
                 stable = None;

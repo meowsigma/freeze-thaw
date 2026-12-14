@@ -99,10 +99,13 @@ pub(super) fn launch_candidate(
     live: impl IntoIterator<Item = Window>,
     pid: u32,
     prior: &HashSet<String>,
+    allow_handoff: bool,
     exe: impl Fn(&str) -> String,
 ) -> Result<Option<Window>, &'static str> {
     let mut matches = live.into_iter().filter(|w| {
-        pid != 0 && w.pid == pid && !prior.contains(&w.address) && same(saved, w, &exe)
+        !prior.contains(&w.address)
+            && (allow_handoff || (pid != 0 && w.pid == pid))
+            && same(saved, w, &exe)
     });
     let matched = matches.next();
     if matches.next().is_some() {
@@ -181,7 +184,7 @@ mod tests {
         let prior = HashSet::from([old.address.clone()]);
         let bad = [splash, unrelated, old];
         assert!(
-            launch_candidate(&saved, bad.clone(), 7, &prior, str::to_owned)
+            launch_candidate(&saved, bad.clone(), 7, &prior, false, str::to_owned)
                 .unwrap()
                 .is_none()
         );
@@ -190,6 +193,7 @@ mod tests {
             bad.into_iter().chain([new.clone()]),
             7,
             &prior,
+            false,
             str::to_owned,
         )
         .unwrap()
@@ -201,7 +205,45 @@ mod tests {
                 [new, window("Report", "also-new", 7)],
                 7,
                 &prior,
+                false,
                 str::to_owned
+            )
+            .unwrap_err()
+            .contains("ambiguous")
+        );
+    }
+
+    #[test]
+    fn browser_handoff_matches_new_window_from_existing_process_and_rejects_ties() {
+        let saved = window("Docs - Chromium", "saved", 1);
+        let preexisting = window("Docs - Chromium", "old-hwnd", 42);
+        let handed_off = window("Docs - Chromium", "new-hwnd", 42);
+        let prior = HashSet::from([preexisting.address.clone()]);
+
+        let matched = launch_candidate(
+            &saved,
+            [preexisting.clone(), handed_off.clone()],
+            99,
+            &prior,
+            true,
+            str::to_owned,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(matched.address, handed_off.address);
+
+        assert!(
+            launch_candidate(
+                &saved,
+                [
+                    preexisting,
+                    handed_off,
+                    window("Docs - Chromium", "second-new", 42)
+                ],
+                99,
+                &prior,
+                true,
+                str::to_owned,
             )
             .unwrap_err()
             .contains("ambiguous")

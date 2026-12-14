@@ -9,16 +9,15 @@ use freeze_thaw_core::{
 };
 
 pub(crate) fn same(saved: &Window, live: &Window) -> bool {
-    !saved.class.trim().is_empty()
-        && !saved.title.trim().is_empty()
-        && saved.class == live.class
-        && saved.title == live.title
-        && match (&saved.document_path, &live.document_path) {
-            (Some(saved), Some(live)) => saved == live,
-            (None, None) => true,
-            // Do not treat a document-backed window as a title-only match.
-            _ => false,
-        }
+    if saved.class.trim().is_empty() || saved.class != live.class {
+        return false;
+    }
+    match (&saved.document_path, &live.document_path) {
+        (Some(saved_doc), Some(live_doc)) => saved_doc == live_doc,
+        (None, None) => !saved.title.trim().is_empty() && saved.title == live.title,
+        // Do not treat a document-backed window as a title-only match.
+        _ => false,
+    }
 }
 
 /// Confirm that an Accessibility element still represents the paired document.
@@ -149,6 +148,18 @@ mod tests {
         assert!(matches!(plan.decisions[1], Decision::Retain(0)));
         assert!(placement_document_matches(&saved[0], &live[1], Some(alpha)));
         assert!(!placement_document_matches(&saved[0], &live[1], Some(beta)));
+    }
+
+    #[test]
+    fn pairs_document_by_path_even_when_title_changes() {
+        let doc = "/Users/example/notes/draft.txt";
+        let saved = vec![document_window("draft.txt", "saved", doc)];
+        let live = vec![document_window("draft.txt — Edited", "live", doc)];
+        let plan = plan(&saved, live.clone(), |_| {
+            panic!("matching document path should retain even after title change")
+        });
+        assert!(matches!(plan.decisions[0], Decision::Retain(0)));
+        assert!(placement_document_matches(&saved[0], &live[0], Some(doc)));
     }
 
     #[test]

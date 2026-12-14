@@ -389,8 +389,13 @@ impl MacOs {
         // The first item is the app bundle handed to Launch Services; the rest
         // are captured application arguments, not arguments for /usr/bin/open.
         let mut argv = vec![bundle.into()];
-        let browser = freeze_thaw_desktop::browser_args(w);
-        argv.extend_from_slice(browser.as_deref().unwrap_or(args));
+        if browser_root(exe).is_some() {
+            let browser = freeze_thaw_desktop::browser_args(w)
+                .context("skipped browser window without saved tab evidence")?;
+            argv.extend(browser);
+        } else {
+            argv.extend_from_slice(args);
+        }
         Ok(argv)
     }
 
@@ -495,9 +500,18 @@ impl MacOs {
             }
             let target = saved.get(*index).context("missing saved browser window")?;
             let (bundle, args) = argv.split_first().context("missing saved browser bundle")?;
+            let exe = target
+                .cmd
+                .as_deref()
+                .and_then(|cmd| cmd.first())
+                .map(String::as_str)
+                .context("missing saved browser executable")?;
+            ensure!(
+                bundle_path(exe) == Some(bundle.as_str()) && Path::new(exe).is_file(),
+                "saved browser executable does not match bundle"
+            );
             // Each saved window remains an independent `--new-window` request.
-            // Launch Services and Chromium route it to one profile process.
-            launch::browser_window(bundle, args)?;
+            launch::browser_window(bundle, exe, args)?;
             let deadline = (Instant::now() + GROUP_WAIT).min(overall);
             let matched = self
                 .wait_for_group_until(&[target], &claimed, deadline)?
