@@ -285,3 +285,83 @@ fn missing_navigation_or_selection_is_not_a_confirmed_browser_page() {
     record(&mut x, 7, &ints(&[101, 3]));
     assert!(snss::parse(&x).unwrap()[0].tabs[0].inferred);
 }
+
+#[test]
+fn browser_launch_strips_restart_flag_and_matches_saved_tab_titles() {
+    use crate::browsers::{Mode, Profile};
+    use freeze_thaw_core::model::Window;
+    use serde_json::json;
+    use std::path::PathBuf;
+
+    let mut w = Window {
+        class: "brave-origin".into(),
+        title: "caffeine bot - Brave Origin".into(),
+        workspace: 3,
+        pid: 10,
+        address: "a".into(),
+        cmd: Some(vec![
+            "/opt/brave-origin-bin/brave".into(),
+            "--user-data-dir=/tmp/brave".into(),
+            "--profile-directory=Default".into(),
+            "--restart".into(),
+        ]),
+        ..Default::default()
+    };
+    w.extra.insert(
+        "tabs".into(),
+        json!(["https://vren.io/a/goonbot/#today", "https://chatgpt.com/"]),
+    );
+    w.extra
+        .insert("tab_titles".into(), json!(["Goonbot", "caffeine bot"]));
+    let profile = Profile {
+        root: PathBuf::from("/tmp/brave"),
+        name: Some("Default".into()),
+    };
+    let idle = browsers::launch_args(&w, &profile, Mode::Idle).unwrap();
+    let window = browsers::launch_args(&w, &profile, Mode::Window).unwrap();
+    assert!(!idle.iter().any(|a| a == "--restart"));
+    assert!(!window.iter().any(|a| a == "--restart"));
+    assert!(browsers::saved_tab_title_matches(
+        &w,
+        "Goonbot - Brave Origin"
+    ));
+    assert!(browsers::saved_tab_title_matches(
+        &w,
+        "caffeine bot - Brave Origin"
+    ));
+    assert!(!browsers::saved_tab_title_matches(
+        &w,
+        "New Tab - Brave Origin"
+    ));
+    assert!(!browsers::saved_tab_title_matches(
+        &w,
+        "FPV Simulator Setup - Google Gemini - Brave Origin"
+    ));
+}
+
+#[test]
+fn normalize_argv_preserves_and_recovers_executable_paths_with_spaces() {
+    use std::fs::{self, Permissions};
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!("ft-argv-test-{}", std::process::id()));
+    let game_dir = dir.join("Liftoff Micro Drones");
+    fs::create_dir_all(&game_dir).unwrap();
+    let exe = game_dir.join("Liftoff Micro Drones.x86_64");
+    fs::write(&exe, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&exe, Permissions::from_mode(0o755)).unwrap();
+    let path_str = exe.to_string_lossy().into_owned();
+
+    assert_eq!(
+        crate::apps::normalize_argv(vec![path_str.clone()]),
+        vec![path_str.clone()]
+    );
+    let broken_split: Vec<String> = path_str.split_whitespace().map(str::to_owned).collect();
+    assert!(broken_split.len() > 1);
+    assert_eq!(crate::apps::normalize_argv(broken_split), vec![path_str]);
+    assert_eq!(
+        crate::apps::normalize_argv(vec!["foot -e htop".into()]),
+        vec!["foot", "-e", "htop"]
+    );
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -48,7 +48,18 @@ pub(crate) fn argv(pid: u32) -> Vec<String> {
 }
 pub(crate) fn normalize_argv(args: Vec<String>) -> Vec<String> {
     if args.len() == 1 && args[0].contains(' ') {
+        if Path::new(&args[0]).is_file() {
+            return args;
+        }
         shlex::split(&args[0]).unwrap_or(args)
+    } else if args.len() > 1 && !executable(&args[0]) {
+        // Recover snapshots saved before the Path::is_file check above, where
+        // an executable path containing spaces was split on whitespace.
+        let joined = args.join(" ");
+        if Path::new(&joined).is_file() && executable(&joined) {
+            return vec![joined];
+        }
+        args
     } else {
         args
     }

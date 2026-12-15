@@ -338,6 +338,7 @@ pub(crate) fn launch_args(w: &Window, p: &Profile, mode: Mode) -> Option<Vec<Str
     }
     let drop = [
         "--restore-last-session",
+        "--restart",
         "--new-window",
         "--no-startup-window",
         "--incognito",
@@ -546,6 +547,25 @@ fn unique(mut it: impl Iterator<Item = Window>) -> Option<Window> {
     let w = it.next()?;
     it.next().is_none().then_some(w)
 }
+pub(crate) fn saved_tab_title_matches(saved: &Window, live_title: &str) -> bool {
+    let live = browser_title(live_title);
+    if !distinguishable(&live) {
+        return false;
+    }
+    if browser_title(&saved.title) == live {
+        return true;
+    }
+    saved
+        .extra
+        .get("tab_titles")
+        .and_then(Value::as_array)
+        .is_some_and(|titles| {
+            titles
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|t| browser_title(t) == live)
+        })
+}
 fn find_explicit(
     h: &Hyprland,
     w: &Window,
@@ -556,6 +576,7 @@ fn find_explicit(
 ) -> Result<Option<Window>> {
     let urls = tabs(w);
     let start = Instant::now();
+    let mut stable: Option<(String, Instant)> = None;
     while start.elapsed() < Duration::from_secs(10) {
         let candidates: Vec<_> = candidates(h, p, owned)?
             .into_iter()
@@ -574,14 +595,58 @@ fn find_explicit(
                 meta(c, "browser_root").is_some_and(|r| std::path::Path::new(r) == p.root)
             });
             capture_browser_tabs(&mut population);
-            if let Some(w) = unique(population.into_iter().filter(|c| {
-                candidates.iter().any(|new| new.address == c.address)
-                    && meta(c, "tab_evidence") == Some("journal")
-                    && same_pages(tabs(c), want)
-                    && profile_matches(w, c)
-            })) {
-                return Ok(Some(w));
+            if let Some(found) = unique(
+                population
+                    .iter()
+                    .filter(|c| {
+                        candidates.iter().any(|new| new.address == c.address)
+                            && meta(c, "tab_evidence") == Some("journal")
+                            && same_pages(tabs(c), want)
+                            && profile_matches(w, c)
+                    })
+                    .cloned(),
+            ) {
+                return Ok(Some(found));
             }
+            // Some Chromium/Brave launches do not flush a new Session_* file
+            // immediately (or a saved URL redirects, changing the journal URL).
+            // Fall back to the sole new window mapped on the isolated staging
+            // workspace once it has stabilized and has no conflicting journal.
+            if let Some(found) = unique(
+                population
+                    .into_iter()
+                    .filter(|c| c.address == candidates[0].address && profile_matches(w, c)),
+            ) {
+                let title_hit = saved_tab_title_matches(w, &found.title);
+                let has_journal = meta(&found, "tab_evidence") == Some("journal");
+                let eligible = if has_journal {
+                    title_hit
+                } else {
+                    !browser_title(&found.title).is_empty()
+                };
+                if eligible {
+                    let (addr, since) =
+                        stable.get_or_insert_with(|| (found.address.clone(), Instant::now()));
+                    if *addr != found.address {
+                        stable = Some((found.address.clone(), Instant::now()));
+                    } else {
+                        let (min_stable, min_elapsed) = if title_hit {
+                            (Duration::from_secs(2), Duration::from_millis(2500))
+                        } else {
+                            (Duration::from_secs(4), Duration::from_secs(5))
+                        };
+                        if since.elapsed() >= min_stable && start.elapsed() >= min_elapsed {
+                            return Ok(Some(found));
+                        }
+                    }
+                } else {
+                    stable = None;
+                }
+            } else {
+                stable = None;
+            }
+        } else {
+            stable = None;
         }
         thread::sleep(Duration::from_millis(150));
     }
