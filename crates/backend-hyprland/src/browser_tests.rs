@@ -649,3 +649,258 @@ fn unread_badge_change_recovers_tabs_and_swapped_aliases_fail_closed() {
     assert!(!both[0].extra.contains_key("tabs"));
     assert!(!both[1].extra.contains_key("tabs"));
 }
+
+fn nav_with_original(
+    out: &mut Vec<u8>,
+    tab: i32,
+    index: i32,
+    url: &str,
+    title: &str,
+    original_request_url: &str,
+) {
+    let mut b = ints(&[tab, index, url.len() as i32]);
+    b.extend(url.as_bytes());
+    b.resize((b.len() + 3) & !3, 0);
+    let t: Vec<_> = title.encode_utf16().collect();
+    b.extend(ints(&[t.len() as i32]));
+    for ch in t {
+        b.extend(ch.to_le_bytes());
+    }
+    b.resize((b.len() + 3) & !3, 0);
+    // encoded_page_state (empty), transition_type, type_mask, referrer_url (empty), referrer_policy
+    b.extend(ints(&[0, 0, 0, 0, 0]));
+    b.extend(ints(&[original_request_url.len() as i32]));
+    b.extend(original_request_url.as_bytes());
+    b.resize((b.len() + 3) & !3, 0);
+    let mut pickle = ints(&[b.len() as i32]);
+    pickle.extend(b);
+    record(out, 6, &pickle);
+}
+
+#[test]
+fn explicit_restore_confirms_redirected_tabs_even_with_preexisting_same_title_window() {
+    use browsers::{ExplicitJournal, Profile};
+    use freeze_thaw_core::{browser_capture::capture_browser_tabs_with_requests, model::Window};
+    use serde_json::json;
+
+    // Pre-existing window 5 has the same active title ("Goonbot") and an older SSO redirect nonce.
+    let mut data = b"SNSS\x03\x00\x00\x00".to_vec();
+    for (id, a) in [
+        (0, [5, 10]),
+        (0, [5, 11]),
+        (0, [5, 12]),
+        (2, [10, 0]),
+        (2, [11, 1]),
+        (2, [12, 2]),
+        (8, [5, 0]),
+    ] {
+        record(&mut data, id, &ints(&a));
+    }
+    nav(&mut data, 10, 0, "https://chat.invalid/", "Goonbot");
+    nav_with_original(
+        &mut data,
+        11,
+        0,
+        "https://sso.invalid/login?nonce=old",
+        "Sign In",
+        "https://lms.invalid/dashboard",
+    );
+    nav_with_original(
+        &mut data,
+        12,
+        0,
+        "https://hop.invalid/saml",
+        "Redirecting",
+        "https://lms.invalid/grades",
+    );
+    nav_with_original(
+        &mut data,
+        12,
+        1,
+        "https://sso.invalid/saml?nonce=old2",
+        "Sign In",
+        "https://hop.invalid/saml",
+    );
+    record(&mut data, 7, &ints(&[12, 1]));
+
+    let dir = TestJournal::new();
+    dir.write("Sessions/Session_1", &data);
+    let profile = Profile {
+        root: dir.0.clone(),
+        name: Some("Default".into()),
+    };
+    let baseline =
+        ExplicitJournal::before_launch(&profile, |_| panic!("unexpected retry")).unwrap();
+
+    let mut existing = Window {
+        title: "Goonbot - Brave Origin".into(),
+        address: "0xold".into(),
+        ..Default::default()
+    };
+    existing.extra.insert("browser_root".into(), json!(dir.0));
+    existing
+        .extra
+        .insert("browser_profile".into(), json!("Default"));
+
+    let mut fresh = existing.clone();
+    fresh.address = "0xnew".into();
+
+    let mut saved = existing.clone();
+    saved.extra.insert(
+        "tabs".into(),
+        json!([
+            "https://chat.invalid/",
+            "https://lms.invalid/dashboard",
+            "https://lms.invalid/grades"
+        ]),
+    );
+    saved.extra.insert("active".into(), json!(0));
+    saved.extra.insert("tab_evidence".into(), json!("journal"));
+
+    // Before the new window flushes to SNSS, fail closed.
+    assert!(
+        baseline
+            .find(
+                &saved,
+                &profile,
+                vec![existing.clone(), fresh.clone()],
+                |c| c.address == "0xnew"
+            )
+            .is_none()
+    );
+
+    // New window 6 flushes with different SSO redirect nonces but matching original_request_url:
+    // tab 21 is a 1-hop HTTP 302 redirect; tab 22 is a 2-hop JS/SAML redirect.
+    for (id, a) in [
+        (0, [6, 20]),
+        (0, [6, 21]),
+        (0, [6, 22]),
+        (2, [20, 0]),
+        (2, [21, 1]),
+        (2, [22, 2]),
+        (8, [6, 0]),
+    ] {
+        record(&mut data, id, &ints(&a));
+    }
+    nav(&mut data, 20, 0, "https://chat.invalid/", "Goonbot");
+    nav_with_original(
+        &mut data,
+        21,
+        0,
+        "https://sso.invalid/login?nonce=new",
+        "Sign In",
+        "https://lms.invalid/dashboard",
+    );
+    nav_with_original(
+        &mut data,
+        22,
+        0,
+        "https://hop.invalid/saml",
+        "Redirecting",
+        "https://lms.invalid/grades",
+    );
+    nav_with_original(
+        &mut data,
+        22,
+        1,
+        "https://sso.invalid/saml?nonce=new2",
+        "Sign In",
+        "https://hop.invalid/saml",
+    );
+    record(&mut data, 7, &ints(&[22, 1]));
+    dir.write("Sessions/Session_1", &data);
+
+    // Confirmed despite both redirected URLs AND pre-existing same-title window on another workspace.
+    let found = baseline
+        .find(
+            &saved,
+            &profile,
+            vec![existing.clone(), fresh.clone()],
+            |c| c.address == "0xnew",
+        )
+        .expect("redirected new browser window must confirm via original_request_url");
+    assert_eq!(found.address, "0xnew");
+    // Freeze/capture keeps the real live URLs and never leaks request URLs into Window.extra.
+    assert!(!found.extra.contains_key("tab_request_urls"));
+
+    // Wrong expected URL must still fail closed.
+    let mut wrong_want = saved.clone();
+    wrong_want.extra.insert(
+        "tabs".into(),
+        json!([
+            "https://chat.invalid/",
+            "https://lms.invalid/wrong",
+            "https://lms.invalid/grades"
+        ]),
+    );
+    assert!(
+        baseline
+            .find(&wrong_want, &profile, vec![existing, fresh.clone()], |c| c
+                .address
+                == "0xnew")
+            .is_none()
+    );
+
+    // Post-thaw outcome verifies a single redirected window using in-memory request URLs.
+    let mut single_dir_data = b"SNSS\x03\x00\x00\x00".to_vec();
+    for (id, a) in [
+        (0, [6, 20]),
+        (0, [6, 21]),
+        (0, [6, 22]),
+        (2, [20, 0]),
+        (2, [21, 1]),
+        (2, [22, 2]),
+        (8, [6, 0]),
+    ] {
+        record(&mut single_dir_data, id, &ints(&a));
+    }
+    nav(
+        &mut single_dir_data,
+        20,
+        0,
+        "https://chat.invalid/",
+        "Goonbot",
+    );
+    nav_with_original(
+        &mut single_dir_data,
+        21,
+        0,
+        "https://sso.invalid/login?nonce=new",
+        "Sign In",
+        "https://lms.invalid/dashboard",
+    );
+    nav_with_original(
+        &mut single_dir_data,
+        22,
+        0,
+        "https://hop.invalid/saml",
+        "Redirecting",
+        "https://lms.invalid/grades",
+    );
+    nav_with_original(
+        &mut single_dir_data,
+        22,
+        1,
+        "https://sso.invalid/saml?nonce=new2",
+        "Sign In",
+        "https://hop.invalid/saml",
+    );
+    record(&mut single_dir_data, 7, &ints(&[22, 1]));
+    let dir2 = TestJournal::new();
+    dir2.write("Sessions/Session_1", &single_dir_data);
+    let mut live_win = fresh;
+    live_win.extra.insert("browser_root".into(), json!(dir2.0));
+    saved.extra.insert("browser_root".into(), json!(dir2.0));
+    let mut wins = [live_win];
+    let reqs = capture_browser_tabs_with_requests(&mut wins);
+    assert_eq!(
+        browsers::outcome_with_requests(&saved, &wins[0], reqs.get(&0).map(Vec::as_slice))
+            .as_deref(),
+        Some("verified")
+    );
+    assert_eq!(
+        browsers::outcome_with_requests(&wrong_want, &wins[0], reqs.get(&0).map(Vec::as_slice))
+            .as_deref(),
+        Some("failed")
+    );
+}

@@ -103,6 +103,7 @@ struct JournalRow {
     session: snss::Session,
     title: String,
     aliases: Vec<(String, String)>,
+    tab_request_urls: Vec<Vec<String>>,
 }
 
 fn match_row(live_title: &str, row: &JournalRow, relaxed: bool) -> Option<MatchKind> {
@@ -130,10 +131,19 @@ fn match_row(live_title: &str, row: &JournalRow, relaxed: bool) -> Option<MatchK
 
 /// Capture only unambiguous journal windows, after platform-specific profile discovery.
 pub fn capture_browser_tabs(wins: &mut [Window]) {
-    capture_with_retry(wins, std::thread::sleep);
+    let _ = capture_with_retry(wins, std::thread::sleep);
 }
 
-fn capture_with_retry(wins: &mut [Window], mut wait: impl FnMut(Duration)) {
+/// Same as `capture_browser_tabs`, also returning per-window SNSS request URLs in memory
+/// (never written into saved snapshots) so thaw can verify tabs that immediately redirected.
+pub fn capture_browser_tabs_with_requests(wins: &mut [Window]) -> HashMap<usize, Vec<Vec<String>>> {
+    capture_with_retry(wins, std::thread::sleep)
+}
+
+fn capture_with_retry(
+    wins: &mut [Window],
+    mut wait: impl FnMut(Duration),
+) -> HashMap<usize, Vec<Vec<String>>> {
     // A single shared budget, regardless of the number of windows or profiles.
     for delay in [0, 100, 250, 550] {
         if delay != 0 {
@@ -142,12 +152,13 @@ fn capture_with_retry(wins: &mut [Window], mut wait: impl FnMut(Duration)) {
         // Match against the original profile hints on every attempt. Do not
         // promote a profile inferred on an earlier pass to a new input hint.
         let mut attempt = wins.to_vec();
-        let complete = capture_journal(&mut attempt, |_, _, _| true, true);
+        let (complete, requests) = capture_journal(&mut attempt, |_| true, |_, _, _| true, true);
         if complete || delay == 550 {
             wins.clone_from_slice(&attempt);
-            break;
+            return requests;
         }
     }
+    HashMap::new()
 }
 
 /// A one-shot exact-title read for callers that already poll (e.g. thaw verification).
@@ -157,7 +168,20 @@ pub fn capture_matching_journal(
     wins: &mut [Window],
     allow: impl Fn(&Path, &str, i32) -> bool,
 ) -> bool {
-    capture_journal(wins, allow, false)
+    capture_journal(wins, |_| true, allow, false).0
+}
+
+/// Same as `capture_matching_journal`, also returning per-window SNSS request URLs in memory.
+/// `is_target` identifies newly launched candidate windows so pre-existing same-title windows
+/// (accounted for by pre-existing non-allowed rows in the same title bucket) do not block a
+/// unique bijection between new windows and new SNSS rows.
+pub fn capture_matching_journal_requests(
+    wins: &mut [Window],
+    is_target: impl Fn(&Window) -> bool,
+    allow: impl Fn(&Path, &str, i32) -> bool,
+) -> (bool, HashMap<usize, Vec<Vec<String>>>) {
+    let targets: Vec<bool> = wins.iter().map(is_target).collect();
+    capture_journal(wins, |i| targets[i], allow, false)
 }
 
 fn components(
@@ -211,9 +235,10 @@ fn components(
 
 fn capture_journal(
     wins: &mut [Window],
+    is_target: impl Fn(usize) -> bool,
     allow: impl Fn(&Path, &str, i32) -> bool,
     relaxed: bool,
-) -> bool {
+) -> (bool, HashMap<usize, Vec<Vec<String>>>) {
     let mut roots = HashMap::<PathBuf, Vec<usize>>::new();
     for (i, w) in wins.iter().enumerate() {
         if let Some(root) = w.extra.get("browser_root").and_then(|v| v.as_str()) {
@@ -221,6 +246,7 @@ fn capture_journal(
         }
     }
     let mut complete = true;
+    let mut requests = HashMap::new();
     for (root, indices) in roots {
         let mut live = Vec::with_capacity(indices.len());
         let mut profiles = BTreeSet::new();
@@ -271,6 +297,7 @@ fn capture_journal(
                         session: r.session,
                         title,
                         aliases,
+                        tab_request_urls: r.tab_request_urls,
                     });
                 }
             } else {
@@ -287,13 +314,29 @@ fn capture_journal(
                 complete = false;
                 return;
             }
-            let first = &rows[comp_r[0]];
+            let target_w: Vec<usize> = comp_w
+                .iter()
+                .copied()
+                .filter(|&wi| is_target(live[wi].win_idx))
+                .collect();
+            let allowed_r: Vec<usize> = comp_r
+                .iter()
+                .copied()
+                .filter(|&ri| allow(&root, &rows[ri].profile, rows[ri].id))
+                .collect();
+            if target_w.is_empty() {
+                complete &= allowed_r.is_empty();
+                return;
+            }
+            if target_w.len() != allowed_r.len() {
+                complete = false;
+                return;
+            }
+            let first = &rows[allowed_r[0]];
             if !first.session.tabs.iter().all(|t| valid_url(&t.url))
-                || !comp_r.iter().all(|&ri| {
+                || !allowed_r.iter().all(|&ri| {
                     let other = &rows[ri];
-                    other.profile == first.profile
-                        && other.session == first.session
-                        && allow(&root, &other.profile, other.id)
+                    other.profile == first.profile && other.session == first.session
                 })
             {
                 complete = false;
@@ -301,8 +344,12 @@ fn capture_journal(
             }
             let inferred = first.session.tabs.iter().any(|t| t.inferred);
             complete &= !inferred;
-            for &wi in comp_w {
-                let w = &mut wins[live[wi].win_idx];
+            let same_requests = allowed_r
+                .iter()
+                .all(|&ri| rows[ri].tab_request_urls == first.tab_request_urls);
+            for &wi in &target_w {
+                let win_idx = live[wi].win_idx;
+                let w = &mut wins[win_idx];
                 let mut tab_titles: Vec<String> =
                     first.session.tabs.iter().map(tab_title).collect();
                 if browser_title(&tab_titles[first.session.active]) != live[wi].title {
@@ -335,6 +382,9 @@ fn capture_journal(
                     "tab_evidence".into(),
                     json!(if inferred { "inferred" } else { "journal" }),
                 );
+                if same_requests {
+                    requests.insert(win_idx, first.tab_request_urls.clone());
+                }
             }
         };
 
@@ -394,5 +444,5 @@ fn capture_journal(
             }
         }
     }
-    complete
+    (complete, requests)
 }

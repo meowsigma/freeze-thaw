@@ -16,7 +16,7 @@ use freeze_thaw_core::{
 };
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     env,
 };
 
@@ -321,10 +321,12 @@ impl Hyprland {
             }
         }
         name_outputs(&mut final_windows, &self.monitors()?);
-        if saved.iter().any(|w| w.extra.contains_key("tabs")) {
+        let browser_requests = if saved.iter().any(|w| w.extra.contains_key("tabs")) {
             browsers::add_identities(&mut final_windows);
-            browsers::capture_browser_tabs(&mut final_windows);
-        }
+            browsers::capture_browser_tabs_with_requests(&mut final_windows)
+        } else {
+            HashMap::new()
+        };
         for ws in workspaces {
             let desired: Vec<_> = out
                 .addresses
@@ -360,17 +362,25 @@ impl Hyprland {
             out.layout.insert(ws, row);
         }
         for (i, mut s) in state {
-            let live = out
-                .addresses
-                .get(&i)
-                .and_then(|addr| final_windows.iter().find(|c| c.address == *addr));
+            let live = out.addresses.get(&i).and_then(|addr| {
+                final_windows
+                    .iter()
+                    .enumerate()
+                    .find(|(_, c)| c.address == *addr)
+            });
             if matches!(s, "open" | "reopened")
-                && live.is_none_or(|c| c.workspace != saved[i].workspace)
+                && live.is_none_or(|(_, c)| c.workspace != saved[i].workspace)
             {
                 s = "failed";
             }
-            let verification = live.and_then(|c| {
-                apps::agent_outcome(&saved[i], c).or_else(|| browsers::outcome(&saved[i], c))
+            let verification = live.and_then(|(idx, c)| {
+                apps::agent_outcome(&saved[i], c).or_else(|| {
+                    browsers::outcome_with_requests(
+                        &saved[i],
+                        c,
+                        browser_requests.get(&idx).map(Vec::as_slice),
+                    )
+                })
             });
             if let Some(value) = verification.as_deref().filter(|v| *v != "verified") {
                 out.diagnostics.push(format!("saved#{i}: {value}"));
@@ -381,7 +391,7 @@ impl Hyprland {
                 _ => out.open += 1,
             }
             out.items
-                .push(json!({"slot":i,"name":label(&saved[i]),"ws":saved[i].workspace,"state":s,"verification":verification,"binding":live.and_then(binding)}));
+                .push(json!({"slot":i,"name":label(&saved[i]),"ws":saved[i].workspace,"state":s,"verification":verification,"binding":live.and_then(|(_, c)| binding(c))}));
         }
         Ok(out)
     }

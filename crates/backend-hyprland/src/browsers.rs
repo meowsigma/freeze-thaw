@@ -5,7 +5,10 @@ use crate::{
 use anyhow::Result;
 use freeze_thaw_core::{
     backend::{Backend, Placement},
-    browser_capture::{capture_matching_journal, valid_url},
+    browser_capture::{
+        capture_browser_tabs_with_requests as core_capture_browser_tabs_with_requests,
+        capture_matching_journal_requests, valid_url,
+    },
     matching::{BROWSER_ROOTS, browser_family, browser_title, class_key, distinguishable},
     model::{Window, Workspace},
     snss,
@@ -223,12 +226,17 @@ pub(crate) fn add_identities(wins: &mut [Window]) {
     }
 }
 pub(crate) fn capture_browser_tabs(wins: &mut [Window]) {
+    let _ = capture_browser_tabs_with_requests(wins);
+}
+pub(crate) fn capture_browser_tabs_with_requests(
+    wins: &mut [Window],
+) -> HashMap<usize, Vec<Vec<String>>> {
     for w in wins.iter_mut() {
         if let Some(p) = profile(w, true) {
             attach_profile(w, &p);
         }
     }
-    freeze_thaw_core::browser_capture::capture_browser_tabs(wins);
+    core_capture_browser_tabs_with_requests(wins)
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Mode {
@@ -245,17 +253,49 @@ fn extension_page(url: &str) -> bool {
         .any(|scheme| url.starts_with(scheme))
 }
 /// Compare tab lists by real pages only, ignoring extension-opened pages.
-pub(crate) fn same_pages(live: Option<Vec<&str>>, want: &[&str]) -> bool {
-    let pages = |v: &[&str]| -> Vec<String> {
-        v.iter()
-            .filter(|u| !extension_page(u))
-            .map(|u| (*u).to_owned())
-            .collect()
+/// When `requested` is supplied from SNSS initial/`original_request_url` records,
+/// a tab that immediately redirected (e.g. HTTP 302 or SSO login) still matches
+/// when its recorded request URL equals the expected URL at the same position.
+pub(crate) fn same_pages_or_requested(
+    live: Option<Vec<&str>>,
+    requested: Option<&[Vec<String>]>,
+    want: &[&str],
+) -> bool {
+    let want: Vec<&str> = want
+        .iter()
+        .copied()
+        .filter(|u| !extension_page(u))
+        .collect();
+    if want.is_empty() {
+        return false;
+    }
+    let Some(live) = live else {
+        return false;
     };
-    live.is_some_and(|l| {
-        let want = pages(want);
-        !want.is_empty() && pages(&l) == want
-    })
+    let aligned_req = requested.filter(|r| r.len() == live.len());
+    let live_pages: Vec<(usize, &str)> = live
+        .iter()
+        .copied()
+        .enumerate()
+        .filter(|(_, u)| !extension_page(u))
+        .collect();
+    if live_pages.len() != want.len() {
+        return false;
+    }
+    live_pages
+        .iter()
+        .zip(want.iter())
+        .all(|((idx, u), expected)| {
+            u == expected
+                || aligned_req
+                    .and_then(|r| r.get(*idx))
+                    .is_some_and(|urls| urls.iter().any(|cand| cand == expected))
+        })
+}
+/// Compare tab lists by real pages only, ignoring extension-opened pages.
+#[cfg(test)]
+pub(crate) fn same_pages(live: Option<Vec<&str>>, want: &[&str]) -> bool {
+    same_pages_or_requested(live, None, want)
 }
 // v0.1 stored the selected title and URL, but not the evidence tag.
 fn legacy_new_tab(w: &Window, pages: &[&str]) -> bool {
@@ -303,7 +343,15 @@ fn selected_page(w: &Window) -> Option<usize> {
     }
     Some(pages[..index].iter().filter(|u| !extension_page(u)).count())
 }
+#[cfg(test)]
 pub(crate) fn outcome(w: &Window, c: &Window) -> Option<String> {
+    outcome_with_requests(w, c, None)
+}
+pub(crate) fn outcome_with_requests(
+    w: &Window,
+    c: &Window,
+    requested: Option<&[Vec<String>]>,
+) -> Option<String> {
     if !w.extra.contains_key("tabs") && browser_family(w).is_none() {
         return None;
     }
@@ -316,7 +364,7 @@ pub(crate) fn outcome(w: &Window, c: &Window) -> Option<String> {
         "unverified"
     } else if meta(w, "browser_root") != meta(c, "browser_root")
         || !profile_matches(w, c)
-        || !same_pages(tabs(c), &tabs(w)?)
+        || !same_pages_or_requested(tabs(c), requested, &tabs(w)?)
     {
         "failed"
     } else if selected_page(w).is_some() && selected_page(w) == selected_page(c) {
@@ -597,11 +645,15 @@ impl ExplicitJournal {
         eligible: impl Fn(&Window) -> bool,
     ) -> Option<Window> {
         let want = tabs(w)?;
-        capture_matching_journal(&mut population, |root, name, id| {
-            root == p.root && name == self.profile && !self.old_ids.contains(&id)
-        });
-        unique(population.into_iter().filter(|c| {
-            eligible(c) && meta(c, "tab_evidence") == Some("journal") && same_pages(tabs(c), &want)
+        let (_, requests) =
+            capture_matching_journal_requests(&mut population, &eligible, |root, name, id| {
+                root == p.root && name == self.profile && !self.old_ids.contains(&id)
+            });
+        unique(population.into_iter().enumerate().filter_map(|(idx, c)| {
+            (eligible(&c)
+                && meta(&c, "tab_evidence") == Some("journal")
+                && same_pages_or_requested(tabs(&c), requests.get(&idx).map(Vec::as_slice), &want))
+            .then_some(c)
         }))
     }
 }
@@ -843,7 +895,7 @@ pub(crate) fn restore_browsers(
                 let mut windows = h.windows()?;
                 add_identities(&mut windows);
                 windows.retain(|c| meta(c, "browser_root").is_some_and(|r| Path::new(r) == p.root));
-                capture_browser_tabs(&mut windows);
+                let requests = capture_browser_tabs_with_requests(&mut windows);
                 // Claim exact tab sets before weaker legacy title matches.
                 let mut order = group.members.clone();
                 order.sort_by_key(|i| startup_only(&saved[*i]));
@@ -852,7 +904,8 @@ pub(crate) fn restore_browsers(
                     let title = browser_title(&want.title);
                     let subset = windows
                         .iter()
-                        .filter(|c| {
+                        .enumerate()
+                        .filter(|(_, c)| {
                             c.workspace == stage
                                 && mapped.contains(&c.address)
                                 && owned.owns(c)
@@ -860,10 +913,14 @@ pub(crate) fn restore_browsers(
                         })
                         // Tab lists identify a window; the title and active tab can be
                         // changed by an extension page, and select_tab fixes the active tab.
-                        .filter(|c| match tabs(want) {
+                        .filter(|(idx, c)| match tabs(want) {
                             Some(wanted) => {
                                 meta(c, "tab_evidence") == Some("journal")
-                                    && same_pages(tabs(c), &wanted)
+                                    && same_pages_or_requested(
+                                        tabs(c),
+                                        requests.get(idx).map(Vec::as_slice),
+                                        &wanted,
+                                    )
                                     && profile_matches(want, c)
                             }
                             None => {
@@ -874,6 +931,7 @@ pub(crate) fn restore_browsers(
                                         .is_some_and(|root| Path::new(root) == p.root)
                             }
                         })
+                        .map(|(_, c)| c)
                         .cloned();
                     // Exact tab/profile/active matches are interchangeable. Legacy
                     // title-only candidates still need to be unique.
@@ -917,18 +975,26 @@ pub(crate) fn restore_browsers(
             // Delayed startup can deliver another saved window while its sibling is being placed.
             let mut before = h.windows()?;
             add_identities(&mut before);
-            capture_browser_tabs(&mut before);
+            let before_requests = capture_browser_tabs_with_requests(&mut before);
             if let Some(c) = before
                 .iter()
-                .filter(|c| {
+                .enumerate()
+                .filter(|(idx, c)| {
                     c.workspace == stage
                         && owned.owns(c)
                         && class_key(&w.class) == class_key(&c.class)
                         && meta(c, "browser_root").is_some_and(|v| Path::new(v) == p.root)
                         && profile_matches(w, c)
                         && meta(c, "tab_evidence") == Some("journal")
-                        && tabs(w).is_some_and(|urls| same_pages(tabs(c), &urls))
+                        && tabs(w).is_some_and(|urls| {
+                            same_pages_or_requested(
+                                tabs(c),
+                                before_requests.get(idx).map(Vec::as_slice),
+                                &urls,
+                            )
+                        })
                 })
+                .map(|(_, c)| c)
                 .min_by_key(|c| &c.address)
             {
                 owned.pick(&c.address);
