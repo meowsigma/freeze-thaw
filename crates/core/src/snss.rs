@@ -63,7 +63,12 @@ fn navigation(d: &[u8]) -> Option<(i32, i32, Tab)> {
     ))
 }
 pub fn parse(d: &[u8]) -> Option<Vec<Session>> {
-    Some(parse_rows(d, false)?.into_iter().map(|(_, row)| row).collect())
+    Some(
+        parse_rows(d, false)?
+            .into_iter()
+            .map(|(_, row)| row)
+            .collect(),
+    )
 }
 
 fn parse_rows(mut d: &[u8], complete: bool) -> Option<Vec<(i32, Session)>> {
@@ -211,23 +216,29 @@ pub(crate) fn profile_names(root: &Path) -> Vec<String> {
 
 /// `None` means the current journal could not be read reliably, not that it was empty.
 pub fn profile_windows(root: &Path, profile: &str) -> Option<Vec<(i32, Session)>> {
-    newest_session(&root.join(profile).join("Sessions")).ok()?
-        .map_or_else(|| Some(vec![]), |(path, len, modified)| {
-            if len > MAX {
-                return None;
-            }
-            let mut f = fs::File::open(path).ok()?;
-            let mut buf = Vec::new();
-            (&mut f).take(len + 1).read_to_end(&mut buf).ok()?;
-            let end = f.metadata().ok()?;
-            if buf.len() as u64 != len || end.len() != len || end.modified().ok()? != modified {
-                return None;
-            }
-            parse_rows(&buf, true)
-        })
+    newest_session(&root.join(profile).join("Sessions"))
+        .ok()?
+        .map_or_else(
+            || Some(vec![]),
+            |(path, len, modified)| {
+                if len > MAX {
+                    return None;
+                }
+                let mut f = fs::File::open(path).ok()?;
+                let mut buf = Vec::new();
+                (&mut f).take(len + 1).read_to_end(&mut buf).ok()?;
+                let end = f.metadata().ok()?;
+                if buf.len() as u64 != len || end.len() != len || end.modified().ok()? != modified {
+                    return None;
+                }
+                parse_rows(&buf, true)
+            },
+        )
 }
 
-fn newest_session(dir: &Path) -> std::io::Result<Option<(std::path::PathBuf, u64, std::time::SystemTime)>> {
+fn newest_session(
+    dir: &Path,
+) -> std::io::Result<Option<(std::path::PathBuf, u64, std::time::SystemTime)>> {
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),

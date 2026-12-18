@@ -122,10 +122,15 @@ fn unknown_profile_cannot_reuse_row_already_matched_to_a_known_profile() {
     };
     window.extra.insert("browser_root".into(), json!(dir.0));
     let mut known = window.clone();
-    known.extra.insert("browser_profile".into(), json!("Default"));
+    known
+        .extra
+        .insert("browser_profile".into(), json!("Default"));
     let mut windows = [known, window];
     capture_browser_tabs(&mut windows);
-    assert_eq!(windows[0].extra.get("tabs"), Some(&json!(["https://a.invalid/"])));
+    assert_eq!(
+        windows[0].extra.get("tabs"),
+        Some(&json!(["https://a.invalid/"]))
+    );
     assert!(!windows[1].extra.contains_key("tabs"));
 }
 
@@ -148,8 +153,14 @@ fn singleton_startup_flag_does_not_hide_a_different_live_profile() {
         ..Default::default()
     }];
     browsers::capture_browser_tabs(&mut windows);
-    assert_eq!(windows[0].extra.get("browser_profile"), Some(&json!("Profile 1")));
-    assert_eq!(windows[0].extra.get("tab_evidence"), Some(&json!("journal")));
+    assert_eq!(
+        windows[0].extra.get("browser_profile"),
+        Some(&json!("Profile 1"))
+    );
+    assert_eq!(
+        windows[0].extra.get("tab_evidence"),
+        Some(&json!("journal"))
+    );
 }
 
 #[test]
@@ -161,8 +172,12 @@ fn explicit_restore_waits_for_a_new_complete_matching_row() {
     let dir = TestJournal::new();
     let stale = journal();
     dir.write("Sessions/Session_1", &stale);
-    let profile = Profile { root: dir.0.clone(), name: Some("Default".into()) };
-    let baseline = ExplicitJournal::before_launch(&profile, |_| panic!("unexpected retry")).unwrap();
+    let profile = Profile {
+        root: dir.0.clone(),
+        name: Some("Default".into()),
+    };
+    let baseline =
+        ExplicitJournal::before_launch(&profile, |_| panic!("unexpected retry")).unwrap();
     let mut wrong = Window {
         title: "Synthetic A - Chromium".into(),
         address: "wrong".into(),
@@ -170,11 +185,17 @@ fn explicit_restore_waits_for_a_new_complete_matching_row() {
     };
     wrong.extra.insert("browser_root".into(), json!(dir.0));
     let mut wanted = wrong.clone();
-    wanted.extra.insert("tabs".into(), json!(["https://a.invalid/"]));
+    wanted
+        .extra
+        .insert("tabs".into(), json!(["https://a.invalid/"]));
     let mut correct = wrong.clone();
     correct.address = "correct".into();
     correct.title = "Synthetic B - Chromium".into();
-    assert!(baseline.find(&wanted, &profile, vec![wrong.clone()], |_| true).is_none());
+    assert!(
+        baseline
+            .find(&wanted, &profile, vec![wrong.clone()], |_| true)
+            .is_none()
+    );
 
     let mut flushed = stale;
     record(&mut flushed, 0, &ints(&[6, 102]));
@@ -182,10 +203,22 @@ fn explicit_restore_waits_for_a_new_complete_matching_row() {
     record(&mut flushed, 8, &ints(&[6, 0]));
     nav(&mut flushed, 102, 0, "https://a.invalid/", "Synthetic B");
     dir.write("Sessions/Session_1", &flushed[..flushed.len() - 1]);
-    assert!(baseline.find(&wanted, &profile, vec![wrong.clone(), correct.clone()], |_| true).is_none());
+    assert!(
+        baseline
+            .find(
+                &wanted,
+                &profile,
+                vec![wrong.clone(), correct.clone()],
+                |_| true
+            )
+            .is_none()
+    );
     dir.write("Sessions/Session_1", &flushed);
     assert_eq!(
-        baseline.find(&wanted, &profile, vec![wrong, correct], |_| true).unwrap().address,
+        baseline
+            .find(&wanted, &profile, vec![wrong, correct], |_| true)
+            .unwrap()
+            .address,
         "correct"
     );
 }

@@ -1055,7 +1055,9 @@ mod platform {
                         "no windows".into()
                     } else if s.autosave(d, now)? {
                         let prior = s.text("capture-warning");
-                        if prior.trim() != json!(warning).to_string() {
+                        if serde_json::from_str::<String>(prior.trim()).ok().as_deref()
+                            != Some(warning.as_str())
+                        {
                             s.put("capture-warning", &warning)?;
                             if !warning.is_empty() && prior.trim_matches(['"', '\n']).is_empty() {
                                 notify(&warning);

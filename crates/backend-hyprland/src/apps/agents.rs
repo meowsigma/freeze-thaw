@@ -504,12 +504,12 @@ fn tui_file_id(path: &Path) -> Option<String> {
     let current: Current = serde_json::from_reader(f.take(4097)).ok()?;
     token(&current.session_id).then_some(current.session_id)
 }
-fn tui_publisher<'a>(
-    active: &'a [Process],
+fn tui_publisher(
+    active: &[Process],
     name: impl Fn(u32) -> String,
     launcher: impl Fn(u32, &str) -> bool,
     field: impl Fn(u32, &str) -> Option<String>,
-) -> Result<Option<(&'a Process, PathBuf)>, ()> {
+) -> Result<Option<(&Process, PathBuf)>, ()> {
     let mut publishers = active
         .iter()
         .filter(|p| matches!(name(p.pid).as_str(), "node" | "node-MainThread"))

@@ -103,7 +103,11 @@ pub(crate) fn profile(w: &Window, live: bool) -> Option<Profile> {
     // The singleton's startup argv identifies its first profile, not each
     // compositor window it subsequently opens for other profiles.
     let name = meta(w, "browser_profile").or_else(|| {
-        if live { None } else { flag(&args, "--profile-directory") }
+        if live {
+            None
+        } else {
+            flag(&args, "--profile-directory")
+        }
     });
     if name.is_some_and(|s| {
         s == "." || s == ".." || s.contains('/') || s.contains('\0') || s.is_empty()
@@ -564,7 +568,10 @@ impl ExplicitJournal {
             .into_iter()
             .map(|(id, _)| id)
             .collect();
-        Some(Self { profile: name.clone(), old_ids })
+        Some(Self {
+            profile: name.clone(),
+            old_ids,
+        })
     }
 
     pub(crate) fn before_launch(p: &Profile, mut wait: impl FnMut(Duration)) -> Option<Self> {
@@ -942,12 +949,17 @@ pub(crate) fn restore_browsers(
                 continue;
             }
             let Some(baseline) = ExplicitJournal::before_launch(p, thread::sleep) else {
-                log.push(format!("saved#{i}: browser journal baseline unavailable; no launch"));
+                log.push(format!(
+                    "saved#{i}: browser journal baseline unavailable; no launch"
+                ));
                 continue;
             };
             keep_stage(h, stage)?;
-            let older = before.iter().map(|w| w.address.clone())
-                .chain(h.windows()?.into_iter().map(|w| w.address)).collect();
+            let older = before
+                .iter()
+                .map(|w| w.address.clone())
+                .chain(h.windows()?.into_iter().map(|w| w.address))
+                .collect();
             dispatch(&[i])?;
             match browser_launch(w, &launches[&i].argv) {
                 Ok(pid) => owned.browser_process(pid),
@@ -964,7 +976,9 @@ pub(crate) fn restore_browsers(
                 select_tab(h, w, &c, stage, log)?;
                 got.insert(i, c);
             } else {
-                log.push(format!("saved#{i}: no unique new browser window confirmed by the journal"));
+                log.push(format!(
+                    "saved#{i}: no unique new browser window confirmed by the journal"
+                ));
                 // Do not let a delayed window for this request be mistaken for
                 // the next request's window, even if the saved pages coincide.
                 note_merged(h, w, &before, log);

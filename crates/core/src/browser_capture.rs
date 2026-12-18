@@ -130,44 +130,51 @@ pub fn capture_matching_journal(
             if let Some(rows) = snss::profile_windows(&root, &name) {
                 for (id, row) in rows {
                     let title = browser_title(&tab_title(&row.tabs[row.active]));
-                    journals.entry((name.clone(), title)).or_default().push((name.clone(), id, row));
+                    journals.entry((name.clone(), title)).or_default().push((
+                        name.clone(),
+                        id,
+                        row,
+                    ));
                 }
             } else {
                 readable = false;
             }
         }
-        let mut assign = |title: &str, indices: Vec<usize>, rows: Vec<(String, i32, snss::Session)>| {
-            if title.is_empty() || rows.len() != indices.len() {
-                complete = false;
-                return;
-            }
-            let (name, _, row) = &rows[0];
-            if !row.tabs.iter().all(|t| valid_url(&t.url))
-                || !rows.iter().all(|(n, id, other)| n == name && other == row && allow(&root, n, *id))
-            {
-                complete = false;
-                return;
-            }
-            let inferred = row.tabs.iter().any(|t| t.inferred);
-            complete &= !inferred;
-            for i in indices {
-                let w = &mut wins[i];
-                w.extra.insert("browser_profile".into(), json!(name));
-                w.extra.insert(
-                    "tabs".into(),
-                    json!(row.tabs.iter().map(|t| &t.url).collect::<Vec<_>>()),
-                );
-                w.extra.insert(
-                    "tab_titles".into(),
-                    json!(row.tabs.iter().map(tab_title).collect::<Vec<_>>()),
-                );
-                w.extra.insert("active".into(), json!(row.active));
-                w.extra.insert(
-                    "tab_evidence".into(),
-                    json!(if inferred { "inferred" } else { "journal" }),
-                );
-            }
-        };
+        let mut assign =
+            |title: &str, indices: Vec<usize>, rows: Vec<(String, i32, snss::Session)>| {
+                if title.is_empty() || rows.len() != indices.len() {
+                    complete = false;
+                    return;
+                }
+                let (name, _, row) = &rows[0];
+                if !row.tabs.iter().all(|t| valid_url(&t.url))
+                    || !rows
+                        .iter()
+                        .all(|(n, id, other)| n == name && other == row && allow(&root, n, *id))
+                {
+                    complete = false;
+                    return;
+                }
+                let inferred = row.tabs.iter().any(|t| t.inferred);
+                complete &= !inferred;
+                for i in indices {
+                    let w = &mut wins[i];
+                    w.extra.insert("browser_profile".into(), json!(name));
+                    w.extra.insert(
+                        "tabs".into(),
+                        json!(row.tabs.iter().map(|t| &t.url).collect::<Vec<_>>()),
+                    );
+                    w.extra.insert(
+                        "tab_titles".into(),
+                        json!(row.tabs.iter().map(tab_title).collect::<Vec<_>>()),
+                    );
+                    w.extra.insert("active".into(), json!(row.active));
+                    w.extra.insert(
+                        "tab_evidence".into(),
+                        json!(if inferred { "inferred" } else { "journal" }),
+                    );
+                }
+            };
         for (key, indices) in known {
             // Reserve this profile/title even if its live and disk counts do
             // not match; an unknown-profile window cannot borrow those rows.
@@ -176,8 +183,11 @@ pub fn capture_matching_journal(
         }
         for (title, indices) in unknown {
             let rows = if readable {
-                journals.iter_mut().filter(|((_, t), _)| t == &title)
-                    .flat_map(|(_, rows)| std::mem::take(rows)).collect()
+                journals
+                    .iter_mut()
+                    .filter(|((_, t), _)| t == &title)
+                    .flat_map(|(_, rows)| std::mem::take(rows))
+                    .collect()
             } else {
                 vec![]
             };
