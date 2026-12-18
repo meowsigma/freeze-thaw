@@ -23,21 +23,26 @@ pub fn label(e: &Window) -> String {
 fn info(file: &Path, s: &Snapshot) -> Value {
     json!({"file":file,"when":s.saved,"name":s.name.as_deref().unwrap_or(""),"count":s.windows.len()})
 }
+pub fn monitor_labels(monitors: &[Monitor]) -> Vec<(&Monitor, &str)> {
+    let mut sorted: Vec<_> = monitors.iter().collect();
+    sorted.sort_by_key(|m| (m.x, m.y));
+    let names: Vec<_> = match sorted.len() {
+        1 => vec![""],
+        2 => vec!["left", "right"],
+        3 => vec!["left", "middle", "right"],
+        _ => sorted.iter().map(|m| m.name.as_str()).collect(),
+    };
+    sorted.into_iter().zip(names).collect()
+}
 pub fn build_status(
     src: Option<(&str, &str, &Snapshot)>,
     live: &[Window],
     monitors: &[Monitor],
     pending: bool,
 ) -> Value {
-    let mut monitors: Vec<_> = monitors.iter().collect();
-    monitors.sort_by_key(|m| (m.x, m.y));
-    let names: Vec<_> = match monitors.len() {
-        1 => vec![""],
-        2 => vec!["left", "right"],
-        3 => vec!["left", "middle", "right"],
-        _ => monitors.iter().map(|m| m.name.as_str()).collect(),
-    };
-    let mut out = json!({"source":null,"open":live.len(),"missing":0,"missing_list":[],"workspaces":[],"monitors":monitors.iter().zip(names).map(|(m,l)|json!({"name":m.name,"label":l})).collect::<Vec<_>>(),"freezes":[],"autosaves":[],"undo":null,"pending":false,"last_thaw":null});
+    let labeled = monitor_labels(monitors);
+    let monitors: Vec<_> = labeled.iter().map(|(m, _)| *m).collect();
+    let mut out = json!({"source":null,"open":live.len(),"missing":0,"missing_list":[],"workspaces":[],"monitors":labeled.iter().map(|(m,l)|json!({"name":m.name,"label":l})).collect::<Vec<_>>(),"freezes":[],"autosaves":[],"undo":null,"pending":false,"last_thaw":null});
     if let Some((path, kind, d)) = src {
         out["source"] = info(Path::new(path), d);
         out["source"]["kind"] = json!(kind);

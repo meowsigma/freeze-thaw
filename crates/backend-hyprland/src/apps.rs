@@ -138,6 +138,7 @@ pub(crate) fn proc_key(pid: u32) -> String {
 impl Hyprland {
     /// Inspect terminals only, without opening browser stores or writing a snapshot.
     pub fn check_agents(&self, scope: &[i32]) -> Result<Vec<Window>> {
+        let monitors = self.monitors()?;
         let mut wins: Vec<_> = self
             .windows()?
             .into_iter()
@@ -148,6 +149,11 @@ impl Hyprland {
             })
             .collect();
         for w in &mut wins {
+            w.monitor_name = monitors
+                .iter()
+                .find(|m| m.id == w.monitor)
+                .map(|m| m.name.clone())
+                .unwrap_or_default();
             agents::capture(w);
         }
         retry_agents(&mut wins);

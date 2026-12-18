@@ -254,11 +254,78 @@ mod platform {
             ". Your {when} layout ({missing} {what} not open) is still saved: run undo or pick it in the list to restore it"
         ))
     }
-    fn agent_note(wins: &[freeze_thaw_core::model::Window], verbose: bool) -> String {
+    #[derive(Default)]
+    struct WsLabels {
+        blocks: std::collections::HashMap<String, i32>,
+        monitors: std::collections::HashMap<String, String>,
+    }
+    impl WsLabels {
+        fn parse(text: &str, monitors: &[freeze_thaw_core::model::Monitor]) -> Self {
+            let mut blocks = std::collections::HashMap::new();
+            for line in text.lines() {
+                let mut fields = line.split('\t');
+                let (Some(block), Some(connector), Some(_)) =
+                    (fields.next(), fields.next(), fields.next())
+                else {
+                    continue;
+                };
+                // Omarchy emits empty connectors for unplugged displays; never map them.
+                if connector.is_empty() {
+                    continue;
+                }
+                if let Ok(b) = block.parse::<i32>()
+                    && b >= 0
+                {
+                    blocks.insert(connector.to_owned(), b);
+                }
+            }
+            let monitors = freeze_thaw_core::status::monitor_labels(monitors)
+                .into_iter()
+                .map(|(m, label)| (m.name.clone(), label.to_owned()))
+                .collect();
+            Self { blocks, monitors }
+        }
+        fn load(monitors: &[freeze_thaw_core::model::Monitor]) -> Self {
+            let path = env::var_os("XDG_STATE_HOME")
+                .filter(|p| !p.is_empty())
+                .map(PathBuf::from)
+                .or_else(|| env::var_os("HOME").map(|p| PathBuf::from(p).join(".local/state")))
+                .map(|p| p.join("omarchy/monitors/workspaces"));
+            let text = path
+                .and_then(|p| fs::read_to_string(p).ok())
+                .unwrap_or_default();
+            Self::parse(&text, monitors)
+        }
+        fn format(&self, ws: i32, monitor_name: &str) -> String {
+            if ws >= 1
+                && !monitor_name.is_empty()
+                && let Some(&block) = self.blocks.get(monitor_name)
+                && (ws - 1) / 10 == block
+            {
+                let slot = (ws - 1) % 10 + 1;
+                let slot_str = if slot == 10 {
+                    "0".to_owned()
+                } else {
+                    slot.to_string()
+                };
+                return match self.monitors.get(monitor_name).map(String::as_str) {
+                    Some(label) if !label.is_empty() => format!("{label} ws{slot_str}"),
+                    _ => format!("ws{slot_str}"),
+                };
+            }
+            format!("ws{ws}")
+        }
+    }
+    fn agent_note(
+        wins: &[freeze_thaw_core::model::Window],
+        verbose: bool,
+        labels: &WsLabels,
+    ) -> String {
         let mut issues = Vec::new();
         let mut verified = 0;
         let mut total = 0;
         for w in wins.iter().filter(|w| w.class == "foot") {
+            let ws = labels.format(w.workspace, &w.monitor_name);
             if let Some(slot) = w.extra.get("agent_slot") {
                 total += 1;
                 let agent = slot["agent"].as_str().unwrap_or("agent");
@@ -270,15 +337,15 @@ mod platform {
                 {
                     verified += 1;
                     if verbose {
-                        issues.push(format!("ws{} {agent}: verified", w.workspace));
+                        issues.push(format!("{ws} {agent}: verified"));
                     }
                 } else {
-                    issues.push(format!("ws{} {agent}: directory only", w.workspace));
+                    issues.push(format!("{ws} {agent}: directory only"));
                 }
             } else if w.extra.contains_key("foreground_unknown")
                 || w.extra.contains_key("agent_failed")
             {
-                issues.push(format!("ws{}: terminal unverified", w.workspace));
+                issues.push(format!("{ws}: terminal unverified"));
             }
         }
         if total == 0 && issues.is_empty() && !verbose {
@@ -293,9 +360,11 @@ mod platform {
     }
     pub fn check_agents(s: &Store, ws: &[i32]) -> Result<()> {
         let h = Hyprland::connect()?;
+        let monitors = h.monitors()?;
+        let labels = WsLabels::load(&monitors);
         let mut wins = h.check_agents(&policy::scope(s, ws)?)?;
         policy::filter(s, h.instance_signature(), &mut wins)?;
-        println!("{}", agent_note(&wins, true));
+        println!("{}", agent_note(&wins, true, &labels));
         Ok(())
     }
     fn notify(message: &str) {
@@ -305,9 +374,10 @@ mod platform {
             .stderr(Stdio::null())
             .status();
     }
-    fn capture_warning(wins: &[freeze_thaw_core::model::Window]) -> String {
+    fn capture_warning(wins: &[freeze_thaw_core::model::Window], labels: &WsLabels) -> String {
         let mut gaps = Vec::new();
         for w in wins {
+            let ws = labels.format(w.workspace, &w.monitor_name);
             let x = &w.extra;
             if (x.contains_key("browser_root")
                 || x.contains_key("tabs")
@@ -323,7 +393,7 @@ mod platform {
                             .is_some_and(|t| i < t.len() as u64)
                     }))
             {
-                gaps.push(format!("ws{} browser tabs", w.workspace));
+                gaps.push(format!("{ws} browser tabs"));
             }
             if x.get("agent_slot").is_some_and(|a| {
                 a["confidence"] != "verified"
@@ -335,7 +405,7 @@ mod platform {
             }) || x.contains_key("foreground_unknown")
                 || x.contains_key("agent_failed")
             {
-                gaps.push(format!("ws{} terminal session", w.workspace));
+                gaps.push(format!("{ws} terminal session"));
             }
         }
         if gaps.is_empty() {
@@ -354,7 +424,7 @@ mod platform {
         let ids = policy::scope(s, ws)?;
         let mut windows = h.capture(&s.root, &ids)?;
         policy::filter(s, h.instance_signature(), &mut windows)?;
-        let incomplete = !capture_warning(&windows).is_empty();
+        let incomplete = !capture_warning(&windows, &WsLabels::default()).is_empty();
         Ok(Snapshot {
             saved: now.format("%F %T").to_string(),
             name: name.filter(|n| !n.is_empty()),
@@ -369,15 +439,18 @@ mod platform {
     }
     pub fn preview(s: &Store, path: Option<&Path>, ws: &[i32], json_out: bool) -> Result<()> {
         let mut warnings = vec![];
+        let mut labels = WsLabels::default();
         let mut report = if let Some((path, mut snapshot)) =
             s.resolve_source(path, &mut warnings)?
         {
             let h = Hyprland::connect()?;
-            let gap = capture_warning(&snapshot.windows);
+            let monitors = h.monitors()?;
+            labels = WsLabels::load(&monitors);
+            policy::prepare(s, &mut snapshot, ws, h.instance_signature())?;
+            let gap = capture_warning(&snapshot.windows, &labels);
             if !gap.is_empty() {
                 warnings.push(gap);
             }
-            policy::prepare(s, &mut snapshot, ws, h.instance_signature())?;
             h.build_thaw_plan(&snapshot, ws)?.preview(&path, &snapshot)
         } else {
             json!({"source":null,"windows":[],"missing_monitors":[],"warnings":["nothing frozen yet"]})
@@ -406,9 +479,14 @@ mod platform {
                 .unwrap_or_default()
         };
         for row in report["windows"].as_array().into_iter().flatten() {
+            let ws_label = row["workspace"]
+                .as_i64()
+                .and_then(|n| i32::try_from(n).ok())
+                .map(|ws| labels.format(ws, row["monitor"].as_str().unwrap_or("")))
+                .unwrap_or_else(|| format!("ws{}", row["workspace"]));
             print!(
-                "ws{} {} {} {} at {} size {}: ",
-                row["workspace"],
+                "{} {} {} {} at {} size {}: ",
+                ws_label,
                 row["monitor"].as_str().unwrap_or("?"),
                 row["class"].as_str().unwrap_or(""),
                 row["title"],
@@ -418,9 +496,14 @@ mod platform {
             match row["action"].as_str() {
                 Some("already_open") => {
                     let c = &row["current"];
+                    let cur_ws = c["workspace"]
+                        .as_i64()
+                        .and_then(|n| i32::try_from(n).ok())
+                        .map(|ws| labels.format(ws, c["monitor"].as_str().unwrap_or("")))
+                        .unwrap_or_else(|| format!("ws{}", c["workspace"]));
                     println!(
-                        "already open on ws{} {} at {} size {}",
-                        c["workspace"],
+                        "already open on {} {} at {} size {}",
+                        cur_ws,
                         c["monitor"].as_str().unwrap_or("?"),
                         c["at"],
                         c["size"]
@@ -962,13 +1045,14 @@ mod platform {
                 } else {
                     s.freeze(&d, now)?;
                     fs::File::create(armed())?;
-                    let warning = capture_warning(&d.windows);
+                    let labels = WsLabels::load(&h.monitors().unwrap_or_default());
+                    let warning = capture_warning(&d.windows, &labels);
                     let mut m = if warning.is_empty() {
                         format!("❄ froze {} windows", d.windows.len())
                     } else {
                         format!("⚠ {warning} · saved {} windows", d.windows.len())
                     };
-                    let note = agent_note(&d.windows, false);
+                    let note = agent_note(&d.windows, false, &labels);
                     if !note.is_empty() {
                         m.push_str(" · ");
                         m.push_str(&note);
@@ -1050,7 +1134,8 @@ mod platform {
                 } else {
                     let d = snapshot(&h, s, None, &[], now)?;
                     let n = d.windows.len();
-                    let warning = capture_warning(&d.windows);
+                    let labels = WsLabels::load(&h.monitors().unwrap_or_default());
+                    let warning = capture_warning(&d.windows, &labels);
                     if n == 0 {
                         "no windows".into()
                     } else if s.autosave(d, now)? {
@@ -1108,28 +1193,29 @@ mod platform {
         use super::*;
         #[test]
         fn capture_health_checks_selected_tab_and_agent() {
+            let labels = WsLabels::default();
             let mut w = freeze_thaw_core::model::Window {
                 class: "chromium".into(),
                 workspace: 3,
                 ..Default::default()
             };
-            assert!(capture_warning(&[w.clone()]).contains("ws3 browser"));
+            assert!(capture_warning(&[w.clone()], &labels).contains("ws3 browser"));
             w.extra
                 .insert("tabs".into(), json!(["https://example.test/"]));
             w.extra.insert("active".into(), json!(0));
             w.extra.insert("browser_root".into(), json!("/profile"));
             w.extra.insert("browser_profile".into(), json!("Default"));
             w.extra.insert("tab_evidence".into(), json!("journal"));
-            assert!(capture_warning(&[w.clone()]).is_empty());
+            assert!(capture_warning(&[w.clone()], &labels).is_empty());
             w.extra.insert("active".into(), json!(1));
-            assert!(!capture_warning(&[w]).is_empty());
+            assert!(!capture_warning(&[w], &labels).is_empty());
             let mut a = freeze_thaw_core::model::Window {
                 class: "foot".into(),
                 ..Default::default()
             };
             a.extra
                 .insert("agent_slot".into(), json!({"confidence":"directory_only"}));
-            assert!(capture_warning(&[a]).contains("terminal session"));
+            assert!(capture_warning(&[a], &labels).contains("terminal session"));
         }
         fn set(items: &[&str]) -> BTreeSet<String> {
             items.iter().map(|s| s.to_string()).collect()
@@ -1145,8 +1231,51 @@ mod platform {
                 "agent_slot".into(),
                 json!({"agent":"hermes","confidence":"directory_only"}),
             );
-            let text = agent_note(&[w], false);
+            let text = agent_note(&[w], false, &WsLabels::default());
             assert!(text.contains("0/1") && text.contains("ws3 hermes: directory only"));
+        }
+        #[test]
+        fn omarchy_workspace_labels_translate_blocks_and_fall_back_safely() {
+            let mon = |id, name: &str, x| freeze_thaw_core::model::Monitor {
+                id,
+                name: name.into(),
+                x,
+                y: 0,
+                focused: id == 0,
+                active: freeze_thaw_core::model::Workspace {
+                    id: 1,
+                    monitor: name.into(),
+                    windows: 0,
+                },
+            };
+            let monitors = [
+                mon(0, "HDMI-A-1", 0),
+                mon(1, "DP-2", 1920),
+                mon(2, "DP-3", 3840),
+            ];
+            // Includes an unplugged row with an empty connector (must be ignored).
+            let map = "0\tHDMI-A-1\tM0\n1\tDP-2\tM1\n2\tDP-3\tM2\n3\t\tUNPLUGGED\n";
+            let labels = WsLabels::parse(map, &monitors);
+
+            assert_eq!(labels.format(1, "HDMI-A-1"), "left ws1");
+            assert_eq!(labels.format(12, "DP-2"), "middle ws2");
+            assert_eq!(labels.format(23, "DP-3"), "right ws3");
+            // Slot 10 displays as 0 (matching Omarchy Workspaces.qml).
+            assert_eq!(labels.format(30, "DP-3"), "right ws0");
+            // Guest workspace outside monitor's block or empty connector falls back to raw ws ID.
+            assert_eq!(labels.format(23, "HDMI-A-1"), "ws23");
+            assert_eq!(labels.format(31, ""), "ws31");
+
+            let browser = freeze_thaw_core::model::Window {
+                class: "brave-origin".into(),
+                workspace: 23,
+                monitor_name: "DP-3".into(),
+                ..Default::default()
+            };
+            assert_eq!(
+                capture_warning(&[browser], &labels),
+                "Incomplete recovery: right ws3 browser tabs"
+            );
         }
         #[test]
         fn wait_uses_last_successful_observation_at_cap() {
