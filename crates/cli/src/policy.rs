@@ -114,15 +114,32 @@ fn ledger(s: &Store, instance: &str) -> Result<Value> {
 }
 pub fn filter(s: &Store, instance: &str, wins: &mut Vec<Window>) -> Result<()> {
     let l = ledger(s, instance)?;
+    filter_parked(&l, wins);
+    Ok(())
+}
+fn filter_parked(l: &Value, wins: &mut Vec<Window>) {
+    // Legacy entries lack a parking location. Only recover those sharing a workspace with an ordinary terminal.
+    let occupied: std::collections::HashSet<_> = wins
+        .iter()
+        .filter(|w| w.class == "foot" && l["quarantine"].get(&w.address).is_none())
+        .map(|w| w.workspace)
+        .collect();
     wins.retain(|w| {
         let q = &l["quarantine"][&w.address];
-        !(q["pid"] == w.pid
-            && q["class"] == w.class
-            && w.extra
-                .get("proc_identity")
-                .is_some_and(|k| k.is_string() && q["process"] == *k))
+        let adopted = w.workspace > 0
+            && q.get("parked_workspace")
+                .and_then(Value::as_i64)
+                .map_or_else(
+                    || occupied.contains(&w.workspace),
+                    |old| old != i64::from(w.workspace),
+                );
+        adopted
+            || !(q["pid"] == w.pid
+                && q["class"] == w.class
+                && w.extra
+                    .get("proc_identity")
+                    .is_some_and(|k| k.is_string() && q["process"] == *k))
     });
-    Ok(())
 }
 pub fn begin(
     s: &Store,
@@ -174,6 +191,41 @@ pub fn finish(
         }
     }
     s.put("bindings.json", &l)
+}
+#[test]
+fn adopted_windows_reenter_capture_but_parked_ones_stay_out() {
+    let mut w = Window {
+        address: "a".into(),
+        pid: 42,
+        class: "chromium".into(),
+        workspace: 4,
+        ..Default::default()
+    };
+    w.extra.insert("proc_identity".into(), json!("proc"));
+    let mut l = json!({"quarantine":{"a":{"class":"chromium","pid":42,"process":"proc","parked_workspace":4}}});
+    let mut v = vec![w.clone()];
+    filter_parked(&l, &mut v);
+    assert!(v.is_empty());
+    w.workspace = 3;
+    v.push(w.clone());
+    filter_parked(&l, &mut v);
+    assert_eq!(v.len(), 1);
+    l["quarantine"]["a"]
+        .as_object_mut()
+        .unwrap()
+        .remove("parked_workspace");
+    filter_parked(&l, &mut v);
+    assert!(v.is_empty());
+    v.extend([
+        w,
+        Window {
+            workspace: 3,
+            class: "foot".into(),
+            ..Default::default()
+        },
+    ]);
+    filter_parked(&l, &mut v);
+    assert_eq!(v.len(), 2);
 }
 pub fn receipt(s: &Store, v: &Value) -> Result<()> {
     s.put("last-thaw.json", v)?;

@@ -305,6 +305,45 @@ mod platform {
             .stderr(Stdio::null())
             .status();
     }
+    fn capture_warning(wins: &[freeze_thaw_core::model::Window]) -> String {
+        let mut gaps = Vec::new();
+        for w in wins {
+            let x = &w.extra;
+            if (x.contains_key("browser_root")
+                || x.contains_key("tabs")
+                || matches!(
+                    w.class.as_str(),
+                    "chromium" | "brave-origin" | "brave-browser" | "google-chrome"
+                ))
+                && !(x.get("tab_evidence") == Some(&json!("journal"))
+                    && x.get("browser_profile").is_some_and(Value::is_string)
+                    && x.get("active").and_then(Value::as_u64).is_some_and(|i| {
+                        x.get("tabs")
+                            .and_then(Value::as_array)
+                            .is_some_and(|t| i < t.len() as u64)
+                    }))
+            {
+                gaps.push(format!("ws{} browser tabs", w.workspace));
+            }
+            if x.get("agent_slot").is_some_and(|a| {
+                a["confidence"] != "verified"
+                    || !a["session"]["id"].is_string()
+                    || !w
+                        .shell_cmd
+                        .as_deref()
+                        .is_some_and(|s| s.starts_with("ft-session-v1:"))
+            }) || x.contains_key("foreground_unknown")
+                || x.contains_key("agent_failed")
+            {
+                gaps.push(format!("ws{} terminal session", w.workspace));
+            }
+        }
+        if gaps.is_empty() {
+            String::new()
+        } else {
+            format!("Incomplete recovery: {}", gaps.join(", "))
+        }
+    }
     fn snapshot(
         h: &Hyprland,
         s: &Store,
@@ -315,6 +354,7 @@ mod platform {
         let ids = policy::scope(s, ws)?;
         let mut windows = h.capture(&s.root, &ids)?;
         policy::filter(s, h.instance_signature(), &mut windows)?;
+        let incomplete = !capture_warning(&windows).is_empty();
         Ok(Snapshot {
             saved: now.format("%F %T").to_string(),
             name: name.filter(|n| !n.is_empty()),
@@ -322,6 +362,7 @@ mod platform {
             extra: [
                 ("hyprland_instance".into(), json!(h.instance_signature())),
                 ("workspace_scope".into(), json!(ids)),
+                ("recovery_incomplete".into(), json!(incomplete)),
             ]
             .into(),
         })
@@ -332,6 +373,10 @@ mod platform {
             s.resolve_source(path, &mut warnings)?
         {
             let h = Hyprland::connect()?;
+            let gap = capture_warning(&snapshot.windows);
+            if !gap.is_empty() {
+                warnings.push(gap);
+            }
             policy::prepare(s, &mut snapshot, ws, h.instance_signature())?;
             h.build_thaw_plan(&snapshot, ws)?.preview(&path, &snapshot)
         } else {
@@ -917,7 +962,12 @@ mod platform {
                 } else {
                     s.freeze(&d, now)?;
                     fs::File::create(armed())?;
-                    let mut m = format!("❄ froze {} windows", d.windows.len());
+                    let warning = capture_warning(&d.windows);
+                    let mut m = if warning.is_empty() {
+                        format!("❄ froze {} windows", d.windows.len())
+                    } else {
+                        format!("⚠ {warning} · saved {} windows", d.windows.len())
+                    };
                     let note = agent_note(&d.windows, false);
                     if !note.is_empty() {
                         m.push_str(" · ");
@@ -1000,10 +1050,22 @@ mod platform {
                 } else {
                     let d = snapshot(&h, s, None, &[], now)?;
                     let n = d.windows.len();
+                    let warning = capture_warning(&d.windows);
                     if n == 0 {
                         "no windows".into()
                     } else if s.autosave(d, now)? {
-                        format!("autosaved {n} windows")
+                        let prior = s.text("capture-warning");
+                        if prior.trim() != json!(warning).to_string() {
+                            s.put("capture-warning", &warning)?;
+                            if !warning.is_empty() && prior.trim_matches(['"', '\n']).is_empty() {
+                                notify(&warning);
+                            }
+                        }
+                        if warning.is_empty() {
+                            format!("autosaved {n} windows")
+                        } else {
+                            format!("autosaved {n} windows · {warning}")
+                        }
                     } else {
                         "skipped: lots of windows just closed (shutting down?)".into()
                     }
@@ -1025,7 +1087,9 @@ mod platform {
         if !message.is_empty() {
             println!("{message}");
             // A thaw that left windows missing is not an informational notice.
-            if tell && (!quiet || failed_thaw.is_some()) {
+            if tell
+                && (!quiet || failed_thaw.is_some() || message.starts_with("⚠ Incomplete recovery"))
+            {
                 notify(&message);
             }
         }
@@ -1040,6 +1104,31 @@ mod platform {
     #[cfg(test)]
     mod monitor_tests {
         use super::*;
+        #[test]
+        fn capture_health_checks_selected_tab_and_agent() {
+            let mut w = freeze_thaw_core::model::Window {
+                class: "chromium".into(),
+                workspace: 3,
+                ..Default::default()
+            };
+            assert!(capture_warning(&[w.clone()]).contains("ws3 browser"));
+            w.extra
+                .insert("tabs".into(), json!(["https://example.test/"]));
+            w.extra.insert("active".into(), json!(0));
+            w.extra.insert("browser_root".into(), json!("/profile"));
+            w.extra.insert("browser_profile".into(), json!("Default"));
+            w.extra.insert("tab_evidence".into(), json!("journal"));
+            assert!(capture_warning(&[w.clone()]).is_empty());
+            w.extra.insert("active".into(), json!(1));
+            assert!(!capture_warning(&[w]).is_empty());
+            let mut a = freeze_thaw_core::model::Window {
+                class: "foot".into(),
+                ..Default::default()
+            };
+            a.extra
+                .insert("agent_slot".into(), json!({"confidence":"directory_only"}));
+            assert!(capture_warning(&[a]).contains("terminal session"));
+        }
         fn set(items: &[&str]) -> BTreeSet<String> {
             items.iter().map(|s| s.to_string()).collect()
         }

@@ -256,8 +256,9 @@ impl Hyprland {
                 for w in windows {
                     if (run.parked.contains_key(&w.address)
                         || (w.workspace == run.stage && run.owned.owns(w)))
-                        && let Some(value) = binding(w)
+                        && let Some(mut value) = binding(w)
                     {
+                        value["parked_workspace"] = serde_json::json!(w.workspace);
                         out.quarantine.push(value);
                     }
                 }
