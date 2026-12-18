@@ -534,10 +534,28 @@ impl Hyprland {
                     }
                     out.diagnostics
                         .push(format!("ws{ws} stopped split reconstruction: {err:#}"));
+                    self.tile_remaining_fresh(ws, saved, &w.known, &fresh, &mut out.diagnostics)?;
                 }
             }
         }
         self.park(run, &mut out.diagnostics)?;
+        Ok(())
+    }
+    fn tile_remaining_fresh(
+        &self,
+        ws: i32,
+        saved: &[Window],
+        known: &BTreeMap<usize, String>,
+        fresh: &BTreeSet<usize>,
+        diagnostics: &mut Vec<String>,
+    ) -> Result<()> {
+        let live = self.windows()?;
+        for i in floating_fresh_tiled(ws, saved, known, fresh, &live) {
+            self.check_view(ws)?;
+            if let Err(err) = self.place(&known[&i], Placement::Float(false)) {
+                diagnostics.push(format!("ws{ws} tiling fallback for saved#{i}: {err:#}"));
+            }
+        }
         Ok(())
     }
     fn restore_classes(
@@ -1044,4 +1062,73 @@ fn name_outputs(windows: &mut [Window], monitors: &[Monitor]) {
 }
 fn layout(diff: &planner::LayoutDiff, missing: usize, retried: bool) -> Value {
     json!({"state":if diff.different.is_empty()&&diff.extra_tiled==0&&missing==0 {"exact"} else {"off"},"retried":retried,"different":diff.different.len(),"extra_tiled":diff.extra_tiled,"missing":missing})
+}
+
+fn floating_fresh_tiled(
+    ws: i32,
+    saved: &[Window],
+    known: &BTreeMap<usize, String>,
+    fresh: &BTreeSet<usize>,
+    live: &[Window],
+) -> Vec<usize> {
+    let mut remaining: Vec<usize> = fresh
+        .iter()
+        .copied()
+        .filter(|&i| {
+            !saved[i].floating
+                && known.get(&i).is_some_and(|addr| {
+                    live.iter()
+                        .any(|c| c.address == *addr && c.workspace == ws && c.floating)
+                })
+        })
+        .collect();
+    remaining.sort_by_key(|&i| (saved[i].at[0], saved[i].at[1], i));
+    remaining
+}
+
+#[cfg(test)]
+mod tests {
+    use super::floating_fresh_tiled;
+    use freeze_thaw_core::model::Window;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    fn win(addr: &str, ws: i32, floating: bool, at: [i32; 2]) -> Window {
+        Window {
+            address: addr.into(),
+            workspace: ws,
+            floating,
+            at,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn fallback_tiles_only_still_floating_fresh_tiled_windows_in_reading_order() {
+        let saved = vec![
+            win("0x1", 23, false, [5274, 535]), // fresh, floating -> include (2nd)
+            win("0x2", 23, false, [5274, 12]),  // fresh, floating -> include (1st)
+            win("0x3", 23, false, [4792, 12]),  // fresh, already tiled -> skip
+            win("0x4", 23, true, [4000, 12]),   // fresh, saved floating -> skip
+            win("0x5", 23, false, [3852, 12]),  // retained, floating -> skip
+        ];
+        let known = BTreeMap::from([
+            (0, "0x1".into()),
+            (1, "0x2".into()),
+            (2, "0x3".into()),
+            (3, "0x4".into()),
+            (4, "0x5".into()),
+        ]);
+        let fresh = BTreeSet::from([0, 1, 2, 3]);
+        let live = vec![
+            win("0x1", 23, true, [5760, -12]),
+            win("0x2", 23, true, [5760, -12]),
+            win("0x3", 23, false, [3852, 12]),
+            win("0x4", 23, true, [4000, 12]),
+            win("0x5", 23, true, [3852, 12]),
+        ];
+        assert_eq!(
+            floating_fresh_tiled(23, &saved, &known, &fresh, &live),
+            vec![1, 0]
+        );
+    }
 }
