@@ -1,4 +1,4 @@
-use crate::model::Snapshot;
+use crate::{browser_capture::valid_url, matching::browser_family, model::Snapshot};
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Duration, Local, NaiveDateTime, TimeZone};
 use serde::{Serialize, de::DeserializeOwned};
@@ -67,14 +67,9 @@ impl Store {
         explicit: Option<&Path>,
         warnings: &mut Vec<String>,
     ) -> Result<Option<(PathBuf, Snapshot)>> {
-        let current = match fs::read_to_string(self.path("current")) {
-            Ok(p) => p,
-            Err(e) if e.kind() == ErrorKind::NotFound || explicit.is_some() => String::new(),
-            Err(e) => return Err(e).context("reading current snapshot selection"),
-        };
-        let selected = (!current.is_empty()).then(|| Path::new(&current));
-        if let Some(p) = explicit.or(selected) {
-            return Ok(Some((p.to_owned(), read_snapshot(p)?)));
+        if let Some(p) = self.selected_path(explicit)? {
+            let snap = read_snapshot(&p)?;
+            return Ok(Some((p, snap)));
         }
         let mut autos: Vec<_> = self
             .list("autosaves")
@@ -107,6 +102,75 @@ impl Store {
             }
         }
         Ok(None)
+    }
+    /// Resolve an automatic login offer, without changing the manual selection.
+    /// Compare capture time, not just the filename: an autosave may have been
+    /// refreshed in a slot whose name predates a manual freeze.
+    pub fn resolve_login_source(
+        &self,
+        explicit: Option<&Path>,
+        warnings: &mut Vec<String>,
+    ) -> Result<Option<(PathBuf, Snapshot)>> {
+        if let Some(p) = self.selected_path(explicit)? {
+            let snap = read_snapshot(&p)?;
+            return Ok(Some((p, snap)));
+        }
+        let freezes = self.list("freezes");
+        // Older versions encoded `use` on the latest freeze as empty current.
+        if self
+            .get::<Value>("undo.json")
+            .is_some_and(|v| v["action"] == "use" && v.get("file").is_none())
+            && let Some(p) = freezes.last()
+        {
+            return Ok(Some((p.clone(), read_snapshot(p)?)));
+        }
+        let legacy = if self.path("freezes").is_dir() {
+            vec![]
+        } else {
+            self.legacy_paths()
+        };
+        let mut best = None;
+        for (freeze, p) in self
+            .list("autosaves")
+            .into_iter()
+            .chain(legacy)
+            .map(|p| (false, p))
+            .chain(freezes.into_iter().map(|p| (true, p)))
+        {
+            match read_snapshot(&p) {
+                Ok(s) if !recovery_complete(&s) => {
+                    warnings.push(format!("Skipping incomplete snapshot {}", p.display()));
+                }
+                Ok(s) => {
+                    let at = match saved_at(&s).map_or_else(|| stamp(&p), Ok) {
+                        Ok(at) => at,
+                        Err(e) => {
+                            warnings.push(format!("Skipping snapshot {}: {e:#}", p.display()));
+                            continue;
+                        }
+                    };
+                    let key = (at, freeze, &p);
+                    if best
+                        .as_ref()
+                        .is_none_or(|(time, manual, path, _)| key > (*time, *manual, path))
+                    {
+                        best = Some((at, freeze, p, s));
+                    }
+                }
+                Err(e) => warnings.push(format!("Skipping {e:#}")),
+            }
+        }
+        Ok(best.map(|(_, _, p, s)| (p, s)))
+    }
+    fn selected_path(&self, explicit: Option<&Path>) -> Result<Option<PathBuf>> {
+        if let Some(p) = explicit {
+            return Ok(Some(p.to_owned()));
+        }
+        match fs::read_to_string(self.path("current")) {
+            Ok(p) => Ok((!p.is_empty()).then(|| p.into())),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e).context("reading current snapshot selection"),
+        }
     }
     fn legacy_paths(&self) -> Vec<PathBuf> {
         let mut paths: Vec<_> = self
@@ -231,6 +295,7 @@ impl Store {
             })
             .peekable();
         let m = d.windows.len();
+        let complete = recovery_complete(&d);
         let prior_high = if let Some(last) = paths.last() {
             let recent_last = recent.next_if_eq(&last).is_some();
             let prior_high = recent
@@ -241,6 +306,7 @@ impl Store {
                 let n = prev.windows.len();
                 if now - stamp(last)? < Duration::minutes(10)
                     && selected.as_ref() != Some(last)
+                    && (complete || !recovery_complete(&prev))
                     && (!recent_last || m >= n || prior_high >= n)
                 {
                     d.name = prev.name;
@@ -270,6 +336,25 @@ impl Store {
         )
         .into_iter()
         .collect();
+        // Incomplete or unreadable samples must not take the only slot in a
+        // complete recovery bucket. Always retain the newest complete layout,
+        // even after the normal age limit, until a complete successor exists.
+        let mut complete = vec![];
+        let mut newest = None;
+        for (i, p) in all.iter().enumerate() {
+            if let Some(s) = load::<Snapshot>(p).filter(recovery_complete) {
+                complete.push(i);
+                let at = saved_at(&s).unwrap_or(times[i]);
+                newest = Some(newest.map_or((at, i), |prior| std::cmp::max(prior, (at, i))));
+            }
+        }
+        let complete_times: Vec<_> = complete.iter().map(|&i| times[i]).collect();
+        keep.extend(
+            thin(now, &complete_times, None)
+                .into_iter()
+                .map(|i| complete[i]),
+        );
+        keep.extend(newest.map(|(_, i)| i));
         // Never thin away the layout the last freeze replaced while undo can restore it.
         if let Some(replaced) = self
             .get::<Value>("undo.json")
@@ -290,13 +375,9 @@ impl Store {
         read_snapshot(&file)?;
         self.put(
             "undo.json",
-            &json!({"action":"use","prev":self.text("current")}),
+            &json!({"action":"use","file":file,"prev":self.text("current")}),
         )?;
-        if self.list("freezes").last() == Some(&file) {
-            self.set("current", "")
-        } else {
-            self.set("current", &file.to_string_lossy())
-        }
+        self.set("current", &file.to_string_lossy())
     }
     pub fn undo(&self) -> Result<String> {
         self.undo_at(Local::now())
@@ -333,15 +414,74 @@ impl Store {
         // state since then (e.g. after a failed thaw at login).
         let replaced =
             Self::replaced_layout(&v, now).filter(|p| p.is_file() && self.safe(p).is_ok());
+        let prev = v["prev"].as_str().unwrap_or("");
         let current = match replaced {
-            Some(p) if self.list("freezes").last() == Some(&p) => String::new(),
+            Some(p) if prev.is_empty() && self.list("freezes").last() == Some(&p) => String::new(),
             Some(p) => p.to_string_lossy().into_owned(),
-            None => v["prev"].as_str().unwrap_or("").to_owned(),
+            None => prev.to_owned(),
         };
         self.set("current", &current)?;
         self.clear("undo.json")?;
         Ok(message)
     }
+}
+/// Whether the snapshot has no known capture gap. Older files may report that
+/// gap only in the saved window metadata; lack of a top-level flag is not proof
+/// of completeness.
+pub fn recovery_complete(s: &Snapshot) -> bool {
+    !s.windows.is_empty()
+        && s.extra.get("recovery_incomplete").and_then(Value::as_bool) != Some(true)
+        && s.windows.iter().all(|w| {
+            let meta = &w.extra;
+            let cmd = w.shell_cmd.as_deref().unwrap_or_default();
+            let unbound_legacy_agent = w.class == "foot"
+                && !meta.contains_key("agent_slot")
+                && matches!(
+                    cmd.split_whitespace().next(),
+                    Some("hermes" | "agy" | "agyapi" | "maki" | "pi")
+                );
+            if meta.get("foreground_unknown").and_then(Value::as_bool) == Some(true)
+                || meta.get("agent_failed").and_then(Value::as_bool) == Some(true)
+                || unbound_legacy_agent
+                || meta.get("agent_slot").is_some_and(|slot| {
+                    slot["confidence"] != "verified"
+                        || !slot["session"].is_object()
+                        || !cmd.starts_with("ft-session-v1:")
+                })
+            {
+                return false;
+            }
+            let evidence = meta.get("tab_evidence").and_then(Value::as_str);
+            if evidence == Some("inferred") {
+                return false;
+            }
+            if meta.contains_key("browser_root") || browser_family(w).is_some() {
+                let Some(tabs) = meta.get("tabs").and_then(Value::as_array) else {
+                    return false;
+                };
+                let active = meta.get("active").and_then(Value::as_u64);
+                let valid = |t: &Value| t.as_str().is_some_and(valid_url);
+                if !active.is_some_and(|i| i < tabs.len() as u64) || !tabs.iter().all(valid) {
+                    return false;
+                }
+                // Legacy captures could infer a placeholder tab from a title.
+                return tabs.iter().filter_map(Value::as_str).any(|url| {
+                    !["chrome-extension:", "moz-extension:", "extension:"]
+                        .iter()
+                        .any(|prefix| url.starts_with(prefix))
+                        && (evidence == Some("journal")
+                            || !matches!(
+                                url,
+                                "chrome://newtab/" | "brave://newtab/" | "about:blank"
+                            ))
+                });
+            }
+            true
+        })
+}
+fn saved_at(s: &Snapshot) -> Option<DateTime<Local>> {
+    let dt = NaiveDateTime::parse_from_str(&s.saved, SAVED).ok()?;
+    Local.from_local_datetime(&dt).latest()
 }
 fn stamp(p: &Path) -> Result<DateTime<Local>> {
     if let Some(s) = p.file_stem().and_then(|s| s.to_str())
