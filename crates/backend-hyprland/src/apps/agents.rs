@@ -374,23 +374,32 @@ fn maki_session(pid: u32) -> Option<Session> {
         file: Some(file),
     })
 }
-fn presence(pid: u32, agent: Agent) -> Option<Session> {
-    let store = home().join(".gemini/antigravity-cli");
+fn presence_id<T>(
+    store: &Path,
+    entries: impl IntoIterator<Item = std::io::Result<(PathBuf, T)>>,
+    mut fdinfo: impl FnMut(T, &Path) -> Option<String>,
+) -> Option<String> {
+    let presence = store.join("presence");
     let mut id = None;
-    for (i, entry) in fs::read_dir(proc(pid, "fd")).ok()?.enumerate() {
+    for (i, entry) in entries.into_iter().enumerate() {
         if i >= 1024 {
             return None;
         }
-        let entry = entry.ok()?;
-        let path = fs::read_link(entry.path()).ok()?;
-        if path.parent() != Some(store.join("presence").as_path()) {
+        let (path, fd) = match entry {
+            Ok(entry) => entry,
+            // /proc lists descriptor numbers before readlink runs. A closed
+            // descriptor no longer holds a claim; keep looking for a live one.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return None,
+        };
+        if path.parent() != Some(presence.as_path()) {
             continue;
         }
         let value = path.file_name()?.to_str()?.strip_suffix(".lock")?;
         if !uuid(value) || id.is_some() {
             return None;
         }
-        let data = text(&proc(pid, "fdinfo").join(entry.file_name()));
+        let data = fdinfo(fd, &path)?;
         if !data
             .lines()
             .any(|l| l.starts_with("lock:") && l.split_whitespace().any(|s| s == "WRITE"))
@@ -399,9 +408,21 @@ fn presence(pid: u32, agent: Agent) -> Option<Session> {
         }
         id = Some(value.to_owned());
     }
+    id
+}
+fn presence(pid: u32, agent: Agent) -> Option<Session> {
+    let store = home().join(".gemini/antigravity-cli");
+    let entries = fs::read_dir(proc(pid, "fd")).ok()?.map(|entry| {
+        let entry = entry?;
+        Ok((fs::read_link(entry.path())?, entry.file_name()))
+    });
     Some(Session {
         agent,
-        id: id?,
+        id: presence_id(&store, entries, |fd, path| {
+            let data = fs::read_to_string(proc(pid, "fdinfo").join(&fd)).ok()?;
+            // Do not associate fdinfo from a reused descriptor with the old path.
+            (fs::read_link(proc(pid, "fd").join(fd)).ok()? == path).then_some(data)
+        })?,
         store,
         profile: None,
         file: None,
@@ -483,66 +504,116 @@ fn tui_file_id(path: &Path) -> Option<String> {
     let current: Current = serde_json::from_reader(f.take(4097)).ok()?;
     token(&current.session_id).then_some(current.session_id)
 }
-fn hermes_lease(active: &[Process]) -> Option<Session> {
-    let base = home().join(".hermes");
-    let mut stores = std::collections::BTreeSet::new();
-    for p in active {
-        if let Some(dir) = environment_field(p.pid, "HERMES_HOME=") {
-            let dir = PathBuf::from(dir);
-            if dir != base && dir.parent() != Some(base.join("profiles").as_path()) {
-                return None;
-            }
-            stores.insert(dir);
-        }
-    }
-    if stores.len() > 1 {
-        return None;
-    }
-    let store = stores.pop_first().unwrap_or_else(|| base.clone());
-    let profile = if store == base {
-        "default".to_owned()
-    } else {
-        store.file_name()?.to_str()?.to_owned()
-    };
+fn tui_publisher<'a>(
+    active: &'a [Process],
+    name: impl Fn(u32) -> String,
+    launcher: impl Fn(u32, &str) -> bool,
+    field: impl Fn(u32, &str) -> Option<String>,
+) -> Result<Option<(&'a Process, PathBuf)>, ()> {
     let mut publishers = active
         .iter()
+        .filter(|p| matches!(name(p.pid).as_str(), "node" | "node-MainThread"))
         .filter(|p| {
-            active
-                .iter()
-                .any(|parent| parent.pid == p.parent && comm(parent.pid) == "hermes")
-                && matches!(comm(p.pid).as_str(), "node" | "node-MainThread")
+            // The publisher may be launched through a shell shim. Walk only
+            // foreground ancestors and stop at non-launcher processes, so a
+            // Node tool further down the TUI's tree cannot claim its receipt.
+            let mut child = *p;
+            for _ in 0..active.len() {
+                let Some(parent) = active.iter().find(|parent| {
+                    parent.pid == child.parent
+                        && parent.tty == child.tty
+                        && parent.group == child.group
+                        && parent.start <= child.start
+                }) else {
+                    return false;
+                };
+                let parent_name = name(parent.pid);
+                if launcher(parent.pid, &parent_name) {
+                    return true;
+                }
+                if !matches!(parent_name.as_str(), "bash" | "sh" | "fish" | "zsh") {
+                    return false;
+                }
+                child = parent;
+            }
+            false
         })
         .filter_map(|p| {
-            environment_field(p.pid, "HERMES_TUI_ACTIVE_SESSION_FILE=")
-                .map(|path| (p, PathBuf::from(path)))
+            field(p.pid, "HERMES_TUI_ACTIVE_SESSION_FILE=").map(|path| (p, PathBuf::from(path)))
         });
-    if let Some((p, path)) = publishers.next() {
-        if publishers.next().is_some()
-            || environment_field(p.pid, "HERMES_HOME=")
-                .map(PathBuf::from)
-                .as_ref()
-                != Some(&store)
-        {
-            return None;
-        }
+    let claimant = publishers.next();
+    if publishers.next().is_some() {
+        return Err(());
+    }
+    Ok(claimant)
+}
+fn hermes_profile(base: &Path, store: &Path) -> Option<String> {
+    if store == base {
+        return Some("default".to_owned());
+    }
+    if store.parent() != Some(base.join("profiles").as_path()) {
+        return None;
+    }
+    let name = store.file_name()?.to_str()?;
+    (name != "default" && token(name)).then(|| name.to_owned())
+}
+fn hermes_binding(
+    base: &Path,
+    active: &[Process],
+    name: impl Fn(u32) -> String,
+    launcher: impl Fn(u32, &str) -> bool,
+    field: impl Fn(u32, &str) -> Option<String>,
+    read_tui: impl FnOnce(&Path) -> Option<String>,
+    read_registry: impl FnOnce(&Path, &[Process]) -> Option<String>,
+) -> Option<Session> {
+    if let Some((p, path)) = tui_publisher(active, name, launcher, &field).ok()? {
+        // The publisher's explicit store is authoritative for its receipt,
+        // not an inherited setting from another process on the terminal.
+        let store = PathBuf::from(field(p.pid, "HERMES_HOME=")?);
+        let profile = hermes_profile(base, &store)?;
         let parent = path.parent()?;
+        let tmpdir = field(p.pid, "TMPDIR=").filter(|v| !v.is_empty());
+        let is_default_tmp = parent == Path::new("/tmp")
+            && tmpdir.is_none()
+            && ["TMP=", "TEMP="]
+                .iter()
+                .all(|key| field(p.pid, key).is_none_or(|v| v.is_empty()));
         if parent != store.join("cache/scratch")
             && parent != base.join("cache/scratch")
-            && environment_field(p.pid, "TMPDIR=")
-                .map(PathBuf::from)
-                .as_deref()
-                != Some(parent)
+            && tmpdir.as_deref().map(Path::new) != Some(parent)
+            && !is_default_tmp
         {
             return None;
         }
         return Some(Session {
             agent: Agent::Hermes,
-            id: tui_file_id(&path)?,
+            id: read_tui(&path)?,
             store,
             profile: Some(profile),
             file: None,
         });
     }
+    let mut stores = std::collections::BTreeSet::new();
+    for p in active {
+        if let Some(dir) = field(p.pid, "HERMES_HOME=") {
+            stores.insert(PathBuf::from(dir));
+        }
+    }
+    if stores.len() > 1 {
+        return None;
+    }
+    let store = stores.pop_first().unwrap_or_else(|| base.to_owned());
+    let profile = hermes_profile(base, &store)?;
+    let id = read_registry(&store, active)?;
+    Some(Session {
+        agent: Agent::Hermes,
+        id,
+        store,
+        profile: Some(profile),
+        file: None,
+    })
+}
+fn hermes_registry(store: &Path, active: &[Process]) -> Option<String> {
     let file = fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -553,14 +624,18 @@ fn hermes_lease(active: &[Process]) -> Option<Session> {
         return None;
     }
     let registry: Registry = serde_json::from_reader(file.take(1048577)).ok()?;
-    let id = unique_lease(&registry.entries, active, &ProcessClock::load()?)?;
-    Some(Session {
-        agent: Agent::Hermes,
-        id,
-        store,
-        profile: Some(profile),
-        file: None,
-    })
+    unique_lease(&registry.entries, active, &ProcessClock::load()?)
+}
+fn hermes_lease(active: &[Process]) -> Option<Session> {
+    hermes_binding(
+        &home().join(".hermes"),
+        active,
+        comm,
+        |pid, name| name == "hermes" || identify(name, &argv(pid)) == Some(Agent::Hermes),
+        environment_field,
+        tui_file_id,
+        hermes_registry,
+    )
 }
 // Only the exact forms emitted by old captures. Never replay the raw text.
 fn legacy(cmd: &str) -> Option<Session> {
@@ -863,6 +938,132 @@ mod tests {
             profile: None,
             file: None,
         }
+    }
+    #[test]
+    fn agy_presence_survives_an_unrelated_closed_descriptor() {
+        let s = agy();
+        let lock = s.store.join("presence").join(format!("{}.lock", s.id));
+        let entries = [Err(std::io::ErrorKind::NotFound.into()), Ok((lock, 8))];
+        assert_eq!(
+            presence_id(&s.store, entries, |fd, _| {
+                assert_eq!(fd, 8);
+                Some("lock:\t1: FLOCK ADVISORY WRITE 42 00:00:123 0 EOF".into())
+            }),
+            Some(s.id)
+        );
+    }
+    #[test]
+    fn agy_presence_requires_one_unambiguous_held_write_lock() {
+        let s = agy();
+        let dir = s.store.join("presence");
+        let lock = dir.join(format!("{}.lock", s.id));
+        let read = |_, _: &Path| Some("lock:\t1: FLOCK ADVISORY READ 42 00:00:123 0 EOF".into());
+        let write = |_, _: &Path| Some("lock:\t1: FLOCK ADVISORY WRITE 42 00:00:123 0 EOF".into());
+        assert!(presence_id(&s.store, [Ok((lock.clone(), 8))], read).is_none());
+        assert!(presence_id(&s.store, [Ok((lock.clone(), 8))], |_, _| None).is_none());
+        assert!(presence_id(&s.store, [Ok((dir.join("recent.lock"), 8))], write).is_none());
+        let another = dir.join("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee.lock");
+        assert!(presence_id(&s.store, [Ok((lock, 8)), Ok((another, 9))], write).is_none());
+        let denied = Err(std::io::ErrorKind::PermissionDenied.into());
+        assert!(presence_id(&s.store, [denied], write).is_none());
+    }
+    fn fixture_process(pid: u32, parent: u32) -> Process {
+        Process {
+            pid,
+            parent,
+            group: 20,
+            tty: 2,
+            foreground: 20,
+            start: u64::from(pid),
+        }
+    }
+    #[test]
+    fn hermes_tui_publisher_is_bound_to_the_launcher_across_a_wrapper() {
+        let p = fixture_process;
+        let active = [p(20, 1), p(21, 20), p(22, 21), p(23, 22), p(24, 20)];
+        let names = |pid| {
+            match pid {
+                20 => "hermes",
+                21 => "bash",
+                22..=24 => "node-MainThread",
+                _ => "",
+            }
+            .to_owned()
+        };
+        let receipt = "/fixture/hermes-tui-active-session-test.json";
+        let launcher = |_, name: &str| name == "hermes";
+        let env = |pid, key: &str| {
+            (pid >= 22 && key == "HERMES_TUI_ACTIVE_SESSION_FILE=").then(|| receipt.to_owned())
+        };
+        assert_eq!(
+            tui_publisher(&active[..4], names, launcher, env).unwrap(),
+            Some((&active[2], PathBuf::from(receipt)))
+        );
+        assert_eq!(tui_publisher(&active[1..], names, launcher, env), Ok(None));
+        assert_eq!(tui_publisher(&active, names, launcher, env), Err(()));
+    }
+    #[test]
+    fn hermes_tui_uses_the_publishers_store_not_an_unrelated_process_store() {
+        let base = PathBuf::from("/fixture/home/.hermes");
+        let profile_store = base.join("profiles/test");
+        let path = base.join("cache/scratch/hermes-tui-active-session-test.json");
+        let p = fixture_process;
+        let active = [p(20, 1), p(21, 20), p(22, 20)];
+        let names = |pid| {
+            match pid {
+                20 => "hermes",
+                21 => "node",
+                22 => "unrelated",
+                _ => "",
+            }
+            .to_owned()
+        };
+        let field = |pid, key: &str| match (pid, key) {
+            (21, "HERMES_TUI_ACTIVE_SESSION_FILE=") => path.to_str().map(str::to_owned),
+            (21, "HERMES_HOME=") => profile_store.to_str().map(str::to_owned),
+            (22, "HERMES_HOME=") => base.to_str().map(str::to_owned),
+            _ => None,
+        };
+        let session = hermes_binding(
+            &base,
+            &active,
+            names,
+            |_, name| name == "hermes",
+            field,
+            |file| {
+                assert_eq!(file, path);
+                Some("local-current".to_owned())
+            },
+            |_, _| panic!("the CLI registry is not evidence for this publisher"),
+        )
+        .unwrap();
+        assert_eq!(session.store, profile_store);
+        assert_eq!(session.profile.as_deref(), Some("test"));
+        assert_eq!(session.id, "local-current");
+    }
+    #[test]
+    fn hermes_tui_accepts_the_linux_temp_default_only_without_an_override() {
+        let active = [fixture_process(20, 1), fixture_process(21, 20)];
+        let binding = |tmp: Option<&str>| {
+            hermes_binding(
+                Path::new("/fixture/home/.hermes"),
+                &active,
+                |pid| if pid == 21 { "node" } else { "hermes" }.to_owned(),
+                |_, name| name == "hermes",
+                |pid, key| match (pid, key) {
+                    (21, "HERMES_TUI_ACTIVE_SESSION_FILE=") => {
+                        Some("/tmp/hermes-tui-active-session-test.json".into())
+                    }
+                    (21, "HERMES_HOME=") => Some("/fixture/home/.hermes".into()),
+                    (21, "TMPDIR=") => tmp.map(str::to_owned),
+                    _ => None,
+                },
+                |_| Some("local-current".into()),
+                |_, _| panic!("never fall back when a publisher claims this slot"),
+            )
+        };
+        assert_eq!(binding(None).unwrap().id, "local-current");
+        assert!(binding(Some("/fixture/elsewhere")).is_none());
     }
     #[test]
     fn maki_ids_match_16_byte_session_names() {
