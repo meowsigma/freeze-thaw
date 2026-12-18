@@ -48,7 +48,7 @@ pub fn browser_family(w: &Window) -> Option<&'static str> {
                 .map(|(k, _)| *k)
         })
 }
-pub fn browser_title(s: &str) -> String {
+pub fn browser_page_title(s: &str) -> &str {
     let s = s.trim();
     let split = [" - ", " – ", " — "]
         .into_iter()
@@ -73,10 +73,13 @@ pub fn browser_title(s: &str) -> String {
                 | "vivaldi"
                 | "opera"
         ) {
-            return l.trim().to_lowercase();
+            return l.trim();
         }
     }
-    s.to_lowercase()
+    s
+}
+pub fn browser_title(s: &str) -> String {
+    browser_page_title(s).to_lowercase()
 }
 /// Titles too generic to identify a window: empty, a bare terminal name, a blank browser tab,
 /// or a shell's default `user@host:path` prompt title.

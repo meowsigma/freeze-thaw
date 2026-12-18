@@ -189,8 +189,17 @@ fn retry_agents(wins: &mut [Window]) {
 }
 pub(crate) fn capture(h: &Hyprland, _state: &Path, scope: &[i32]) -> Result<Vec<Window>> {
     let monitors = h.monitors()?;
-    let mut wins: Vec<_> = h
-        .windows()?
+    // Populate argv and correlate browser journals across ALL mapped windows
+    // (including out-of-scope and special workspaces) so a scoped capture never
+    // steals an out-of-scope browser window's journal row.
+    let mut all = h.windows()?;
+    for w in &mut all {
+        if w.class != "foot" {
+            w.cmd = Some(argv(w.pid));
+        }
+    }
+    browsers::capture_browser_tabs(&mut all);
+    let mut wins: Vec<_> = all
         .into_iter()
         .filter(|w| tracked(w) && (scope.is_empty() || scope.contains(&w.workspace)))
         .collect();
@@ -204,13 +213,11 @@ pub(crate) fn capture(h: &Hyprland, _state: &Path, scope: &[i32]) -> Result<Vec<
             if let Some(key) = valid_proc_key(w.pid) {
                 w.extra.insert("proc_identity".into(), json!(key));
             }
-            w.cmd = Some(argv(w.pid));
             continue;
         }
         agents::capture(w);
     }
     retry_agents(&mut wins);
-    browsers::capture_browser_tabs(&mut wins);
     Ok(wins)
 }
 /// Arguments that run a command in its own transient systemd user scope.

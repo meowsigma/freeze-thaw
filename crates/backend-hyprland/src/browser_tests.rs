@@ -505,3 +505,147 @@ fn normalize_argv_preserves_and_recovers_executable_paths_with_spaces() {
     );
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn same_url_alias_recovers_stale_spa_title_and_refreshes_tab_title() {
+    use freeze_thaw_core::{
+        browser_capture::{capture_browser_tabs, capture_matching_journal},
+        model::Window,
+    };
+    use serde_json::json;
+
+    let mut data = b"SNSS\x03\x00\x00\x00".to_vec();
+    record(&mut data, 0, &ints(&[1, 10]));
+    record(&mut data, 2, &ints(&[10, 0]));
+    record(&mut data, 8, &ints(&[1, 0]));
+    // Earlier nav on the same URL has the real title; latest selected nav has stale SPA title.
+    nav(
+        &mut data,
+        10,
+        0,
+        "https://gemini.invalid/app/1",
+        "Agent HUD Pet - Google Gemini",
+    );
+    nav(
+        &mut data,
+        10,
+        1,
+        "https://gemini.invalid/app/2",
+        "Different URL Page - Google Gemini",
+    );
+    nav(
+        &mut data,
+        10,
+        2,
+        "https://gemini.invalid/app/1",
+        "Other Chat - Google Gemini",
+    );
+    record(&mut data, 7, &ints(&[10, 2]));
+
+    let dir = TestJournal::new();
+    dir.write("Sessions/Session_1", &data);
+
+    let mut w = Window {
+        title: "Agent HUD Pet - Google Gemini - Brave Origin".into(),
+        ..Default::default()
+    };
+    w.extra.insert("browser_root".into(), json!(dir.0));
+
+    // Thaw verification (`capture_matching_journal`) stays strictly exact-only.
+    let mut thaw_probe = [w.clone()];
+    assert!(!capture_matching_journal(&mut thaw_probe, |_, _, _| true));
+    assert!(!thaw_probe[0].extra.contains_key("tabs"));
+
+    // Snapshot capture recovers via same-URL alias and stores the live page title for select_tab.
+    let mut cap = [w];
+    capture_browser_tabs(&mut cap);
+    assert_eq!(cap[0].extra.get("tab_evidence"), Some(&json!("journal")));
+    assert_eq!(
+        cap[0].extra.get("tabs"),
+        Some(&json!(["https://gemini.invalid/app/1"]))
+    );
+    assert_eq!(
+        cap[0].extra.get("tab_titles"),
+        Some(&json!(["Agent HUD Pet - Google Gemini"]))
+    );
+
+    // Different-URL history entry must NOT alias the active tab.
+    let mut wrong_url = Window {
+        title: "Different URL Page - Google Gemini - Brave Origin".into(),
+        ..Default::default()
+    };
+    wrong_url.extra.insert("browser_root".into(), json!(dir.0));
+    let mut bad = [wrong_url];
+    capture_browser_tabs(&mut bad);
+    assert!(!bad[0].extra.contains_key("tabs"));
+}
+
+#[test]
+fn unread_badge_change_recovers_tabs_and_swapped_aliases_fail_closed() {
+    use freeze_thaw_core::{browser_capture::capture_browser_tabs, model::Window};
+    use serde_json::json;
+
+    // 1. Live unread count ticked from (6) to (7): recovers cleanly and updates active title.
+    let mut badge_data = b"SNSS\x03\x00\x00\x00".to_vec();
+    record(&mut badge_data, 0, &ints(&[1, 10]));
+    record(&mut badge_data, 2, &ints(&[10, 0]));
+    record(&mut badge_data, 8, &ints(&[1, 0]));
+    nav(
+        &mut badge_data,
+        10,
+        0,
+        "https://chat.invalid/",
+        "(6) Goonbot",
+    );
+    record(&mut badge_data, 7, &ints(&[10, 0]));
+    let dir = TestJournal::new();
+    dir.write("Sessions/Session_1", &badge_data);
+    let mut w = Window {
+        title: "(7) Goonbot - Brave Origin".into(),
+        ..Default::default()
+    };
+    w.extra.insert("browser_root".into(), json!(dir.0));
+    let mut wins = [w];
+    capture_browser_tabs(&mut wins);
+    assert_eq!(wins[0].extra.get("tab_evidence"), Some(&json!("journal")));
+    assert_eq!(
+        wins[0].extra.get("tab_titles"),
+        Some(&json!(["(7) Goonbot"]))
+    );
+
+    // 2. Cross-window swapped aliases must fail closed instead of swapping assignments:
+    // row 1 has selected "A" + same-URL alias "(1) B";
+    // row 2 has selected "(2) B" + same-URL alias "A";
+    // live windows are "A" and "(1) B".
+    let mut swap = b"SNSS\x03\x00\x00\x00".to_vec();
+    record(&mut swap, 0, &ints(&[1, 10]));
+    record(&mut swap, 2, &ints(&[10, 0]));
+    record(&mut swap, 8, &ints(&[1, 0]));
+    nav(&mut swap, 10, 0, "https://one.invalid/", "(1) B");
+    nav(&mut swap, 10, 1, "https://one.invalid/", "A");
+    record(&mut swap, 7, &ints(&[10, 1]));
+
+    record(&mut swap, 0, &ints(&[2, 20]));
+    record(&mut swap, 2, &ints(&[20, 0]));
+    record(&mut swap, 8, &ints(&[2, 0]));
+    nav(&mut swap, 20, 0, "https://two.invalid/", "A");
+    nav(&mut swap, 20, 1, "https://two.invalid/", "(2) B");
+    record(&mut swap, 7, &ints(&[20, 1]));
+
+    let dir2 = TestJournal::new();
+    dir2.write("Sessions/Session_1", &swap);
+    let mut w1 = Window {
+        title: "A - Chromium".into(),
+        ..Default::default()
+    };
+    w1.extra.insert("browser_root".into(), json!(dir2.0));
+    let mut w2 = Window {
+        title: "(1) B - Chromium".into(),
+        ..Default::default()
+    };
+    w2.extra.insert("browser_root".into(), json!(dir2.0));
+    let mut both = [w1, w2];
+    capture_browser_tabs(&mut both);
+    assert!(!both[0].extra.contains_key("tabs"));
+    assert!(!both[1].extra.contains_key("tabs"));
+}

@@ -18,6 +18,12 @@ pub struct Session {
     pub tabs: Vec<Tab>,
     pub active: usize,
 }
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct WindowRow {
+    pub id: i32,
+    pub session: Session,
+    pub active_aliases: Vec<String>,
+}
 #[derive(Default)]
 struct History {
     window: Option<i32>,
@@ -66,12 +72,12 @@ pub fn parse(d: &[u8]) -> Option<Vec<Session>> {
     Some(
         parse_rows(d, false)?
             .into_iter()
-            .map(|(_, row)| row)
+            .map(|row| row.session)
             .collect(),
     )
 }
 
-fn parse_rows(mut d: &[u8], complete: bool) -> Option<Vec<(i32, Session)>> {
+fn parse_rows(mut d: &[u8], complete: bool) -> Option<Vec<WindowRow>> {
     if d.get(..4)? != b"SNSS" || !matches!(i32_at(d, 4)?, 1 | 3) {
         return None;
     }
@@ -166,26 +172,40 @@ fn parse_rows(mut d: &[u8], complete: bool) -> Option<Vec<(i32, Session)>> {
         if !h.nav.contains_key(&h.selected) {
             nav.inferred = true;
         }
-        rows.entry(win).or_default().push((h.position, tab, nav));
+        let mut aliases = Vec::new();
+        for entry in h.nav.values() {
+            if !entry.title.is_empty()
+                && entry.url == nav.url
+                && entry.title != nav.title
+                && !aliases.contains(&entry.title)
+            {
+                aliases.push(entry.title.clone());
+            }
+        }
+        rows.entry(win)
+            .or_default()
+            .push((h.position, tab, nav, aliases));
     }
     Some(
         rows.into_iter()
             .map(|(win, mut rows)| {
-                rows.sort_by_key(|(position, tab, _)| (*position, *tab));
+                rows.sort_by_key(|(position, tab, _, _)| (*position, *tab));
                 let selection = active
                     .get(&win)
-                    .and_then(|wanted| rows.iter().position(|(p, _, _)| p == wanted));
+                    .and_then(|wanted| rows.iter().position(|(p, _, _, _)| p == wanted));
                 if selection.is_none() {
                     rows[0].2.inferred = true;
                 }
                 let active = selection.unwrap_or(0);
-                (
-                    win,
-                    Session {
-                        tabs: rows.into_iter().map(|(_, _, t)| t).collect(),
+                let active_aliases = rows[active].3.clone();
+                WindowRow {
+                    id: win,
+                    session: Session {
+                        tabs: rows.into_iter().map(|(_, _, t, _)| t).collect(),
                         active,
                     },
-                )
+                    active_aliases,
+                }
             })
             .collect(),
     )
@@ -215,7 +235,7 @@ pub(crate) fn profile_names(root: &Path) -> Vec<String> {
 }
 
 /// `None` means the current journal could not be read reliably, not that it was empty.
-pub fn profile_windows(root: &Path, profile: &str) -> Option<Vec<(i32, Session)>> {
+pub fn profile_window_rows(root: &Path, profile: &str) -> Option<Vec<WindowRow>> {
     newest_session(&root.join(profile).join("Sessions"))
         .ok()?
         .map_or_else(
@@ -234,6 +254,16 @@ pub fn profile_windows(root: &Path, profile: &str) -> Option<Vec<(i32, Session)>
                 parse_rows(&buf, true)
             },
         )
+}
+
+/// `None` means the current journal could not be read reliably, not that it was empty.
+pub fn profile_windows(root: &Path, profile: &str) -> Option<Vec<(i32, Session)>> {
+    Some(
+        profile_window_rows(root, profile)?
+            .into_iter()
+            .map(|r| (r.id, r.session))
+            .collect(),
+    )
 }
 
 fn newest_session(
