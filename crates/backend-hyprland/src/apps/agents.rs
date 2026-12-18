@@ -241,16 +241,11 @@ fn process(pid: u32) -> Option<Process> {
     parse(pid, &text(&proc(pid, "stat")))
 }
 fn foreground(root: u32) -> Option<Vec<Process>> {
-    let terminal = process(root)?;
-    let mut queue = vec![terminal.clone()];
-    let mut active = vec![];
-    let mut tty = None;
-    // Worker threads are not child processes. Bound both independently so
-    // a busy agent cannot exhaust the process allowance with idle threads.
     let mut tasks_left = 4096usize;
     let mut children_left = 512usize;
-    while let Some(parent) = queue.pop() {
-        for task in fs::read_dir(proc(parent.pid, "task")).ok()? {
+    collect_foreground(root, process, |pid| {
+        let mut out = Vec::new();
+        for task in fs::read_dir(proc(pid, "task")).ok()? {
             tasks_left = tasks_left.checked_sub(1)?;
             let children = match fs::read_to_string(task.ok()?.path().join("children")) {
                 Ok(s) => s,
@@ -259,30 +254,73 @@ fn foreground(root: u32) -> Option<Vec<Process>> {
             };
             for child in children.split_whitespace() {
                 children_left = children_left.checked_sub(1)?;
-                let Some(p) = process(child.parse().ok()?) else {
-                    continue;
-                };
-                if p.parent != parent.pid || p.start < parent.start {
-                    continue;
-                }
-                if p.tty != 0 && p.group == p.foreground && p.group != 0 {
-                    if tty
-                        .replace((p.tty, p.group))
-                        .is_some_and(|t| t != (p.tty, p.group))
+                out.push(child.parse().ok()?);
+            }
+        }
+        Some(out)
+    })
+}
+fn collect_foreground(
+    root: u32,
+    mut read_proc: impl FnMut(u32) -> Option<Process>,
+    mut read_children: impl FnMut(u32) -> Option<Vec<u32>>,
+) -> Option<Vec<Process>> {
+    let terminal = read_proc(root)?;
+    // Never seed terminal_tty from root.tty: a terminal launched from another
+    // shell can inherit the launcher's TTY while creating a fresh PTY for its
+    // own window.
+    let mut queue = vec![(terminal.clone(), false)];
+    let mut active = vec![];
+    let mut terminal_tty = None;
+    let mut fg_group = None;
+    while let Some((parent, reached_tty)) = queue.pop() {
+        for child_pid in read_children(parent.pid)? {
+            let Some(p) = read_proc(child_pid) else {
+                continue;
+            };
+            if p.parent != parent.pid || p.start < parent.start {
+                continue;
+            }
+            if !reached_tty {
+                if p.tty != 0 {
+                    if terminal_tty.replace(p.tty).is_some_and(|t| t != p.tty) {
+                        return None;
+                    }
+                    if fg_group
+                        .replace(p.foreground)
+                        .is_some_and(|g| g != p.foreground)
                     {
                         return None;
                     }
+                    if p.group == p.foreground && p.group != 0 {
+                        active.push(p.clone());
+                    }
+                    queue.push((p, true));
+                } else {
+                    queue.push((p, false));
+                }
+            } else if Some(p.tty) == terminal_tty {
+                if fg_group
+                    .replace(p.foreground)
+                    .is_some_and(|g| g != p.foreground)
+                {
+                    return None;
+                }
+                if p.group == p.foreground && p.group != 0 {
                     active.push(p.clone());
                 }
-                queue.push(p);
+                queue.push((p, true));
             }
+            // Once on the terminal's PTY, children with another TTY (nested
+            // sub-PTYs like ssh/expect) or tty == 0 (detached helpers) cannot
+            // belong to this terminal's foreground process group.
         }
-        if process(parent.pid)? != parent {
+        if read_proc(parent.pid)? != parent {
             return None;
         }
     }
     active.sort_by_key(|p| p.pid);
-    (process(root)? == terminal).then_some(active)
+    (read_proc(root)? == terminal).then_some(active)
 }
 fn identify(name: &str, args: &[String]) -> Option<Agent> {
     let base = |i: usize| Path::new(args.get(i)?).file_name()?.to_str();
@@ -1277,5 +1315,88 @@ mod tests {
         s.id = agy().id;
         s.file = Some(s.store.join(format!("dir/time_{}.jsonl", s.id)));
         assert!(s.command().is_some());
+    }
+    fn run_foreground(root: u32, procs: &[Process]) -> Option<Vec<u32>> {
+        let by_pid: std::collections::HashMap<u32, Process> =
+            procs.iter().cloned().map(|p| (p.pid, p)).collect();
+        collect_foreground(
+            root,
+            |pid| by_pid.get(&pid).cloned(),
+            |pid| {
+                Some(
+                    procs
+                        .iter()
+                        .filter(|p| p.parent == pid)
+                        .map(|p| p.pid)
+                        .collect(),
+                )
+            },
+        )
+        .map(|v| v.into_iter().map(|p| p.pid).collect())
+    }
+    #[test]
+    fn foreground_ignores_nested_sub_pty_and_launcher_tty() {
+        let proc = |pid, parent, group, tty, foreground| Process {
+            pid,
+            parent,
+            group,
+            tty,
+            foreground,
+            start: u64::from(pid),
+        };
+        // Normal foot -> bash -> agy -> ssh on nested sub-PTY (pts/4 vs pts/0).
+        let tree = [
+            proc(10, 1, 10, 0, 0),
+            proc(11, 10, 11, 34816, 12),
+            proc(12, 11, 12, 34816, 12),
+            proc(13, 12, 13, 34820, 13),
+        ];
+        assert_eq!(run_foreground(10, &tree), Some(vec![12]));
+
+        // Terminal root launched from another shell inherits launcher TTY 34816
+        // while its own window runs on TTY 34820.
+        let launched = [
+            proc(10, 1, 10, 34816, 10),
+            proc(11, 10, 11, 34820, 12),
+            proc(12, 11, 12, 34820, 12),
+            proc(13, 12, 13, 34821, 13),
+        ];
+        assert_eq!(run_foreground(10, &launched), Some(vec![12]));
+
+        // Detached tty=0 helper spawned by agent cannot interfere via its own sub-PTY.
+        let detached = [
+            proc(10, 1, 10, 0, 0),
+            proc(11, 10, 11, 34816, 12),
+            proc(12, 11, 12, 34816, 12),
+            proc(13, 12, 13, 0, 0),
+            proc(14, 13, 14, 34825, 14),
+        ];
+        assert_eq!(run_foreground(10, &detached), Some(vec![12]));
+    }
+    #[test]
+    fn foreground_rejects_multi_tty_server_and_contradictory_tpgid() {
+        let proc = |pid, parent, group, tty, foreground| Process {
+            pid,
+            parent,
+            group,
+            tty,
+            foreground,
+            start: u64::from(pid),
+        };
+        // Multi-window terminal server hosting two separate PTYs fails closed.
+        let server = [
+            proc(10, 1, 10, 0, 0),
+            proc(11, 10, 11, 34816, 11),
+            proc(12, 10, 12, 34817, 12),
+        ];
+        assert_eq!(run_foreground(10, &server), None);
+
+        // Background shell and child disagree on foreground pgrp on the same TTY.
+        let race = [
+            proc(10, 1, 10, 0, 0),
+            proc(11, 10, 11, 34816, 11),
+            proc(12, 11, 12, 34816, 12),
+        ];
+        assert_eq!(run_foreground(10, &race), None);
     }
 }
