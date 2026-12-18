@@ -300,6 +300,7 @@ mod platform {
             if ws >= 1
                 && !monitor_name.is_empty()
                 && let Some(&block) = self.blocks.get(monitor_name)
+                && let Some(label) = self.monitors.get(monitor_name)
                 && (ws - 1) / 10 == block
             {
                 let slot = (ws - 1) % 10 + 1;
@@ -308,9 +309,10 @@ mod platform {
                 } else {
                     slot.to_string()
                 };
-                return match self.monitors.get(monitor_name).map(String::as_str) {
-                    Some(label) if !label.is_empty() => format!("{label} ws{slot_str}"),
-                    _ => format!("ws{slot_str}"),
+                return if label.is_empty() {
+                    format!("ws{slot_str}")
+                } else {
+                    format!("{label} ws{slot_str}")
                 };
             }
             format!("ws{ws}")
@@ -1253,8 +1255,8 @@ mod platform {
                 mon(1, "DP-2", 1920),
                 mon(2, "DP-3", 3840),
             ];
-            // Includes an unplugged row with an empty connector (must be ignored).
-            let map = "0\tHDMI-A-1\tM0\n1\tDP-2\tM1\n2\tDP-3\tM2\n3\t\tUNPLUGGED\n";
+            // Includes an unplugged row with an empty connector and a stale disconnected connector.
+            let map = "0\tHDMI-A-1\tM0\n1\tDP-2\tM1\n2\tDP-3\tM2\n3\t\tUNPLUGGED\n4\tDP-9\tSTALE\n";
             let labels = WsLabels::parse(map, &monitors);
 
             assert_eq!(labels.format(1, "HDMI-A-1"), "left ws1");
@@ -1262,9 +1264,10 @@ mod platform {
             assert_eq!(labels.format(23, "DP-3"), "right ws3");
             // Slot 10 displays as 0 (matching Omarchy Workspaces.qml).
             assert_eq!(labels.format(30, "DP-3"), "right ws0");
-            // Guest workspace outside monitor's block or empty connector falls back to raw ws ID.
+            // Guest workspace, empty connector, or disconnected monitor falls back to raw ws ID.
             assert_eq!(labels.format(23, "HDMI-A-1"), "ws23");
             assert_eq!(labels.format(31, ""), "ws31");
+            assert_eq!(labels.format(43, "DP-9"), "ws43");
 
             let browser = freeze_thaw_core::model::Window {
                 class: "brave-origin".into(),
