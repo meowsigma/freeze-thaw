@@ -49,6 +49,10 @@ struct Client {
     monitor: Option<i32>,
 }
 impl Hyprland {
+    #[cfg(test)]
+    pub(crate) fn from_socket(socket: PathBuf) -> Self {
+        Self { socket }
+    }
     pub fn connect() -> Result<Self> {
         let session = session_environment();
         let runtime = env::var_os("XDG_RUNTIME_DIR")

@@ -156,25 +156,33 @@ impl Hyprland {
                 ));
             }
         }
-        if !launches.is_empty() {
+        let has_stranded_floating = work.iter().any(|(&ws, w)| {
+            !stranded_floating_tiled(ws, saved, &w.known, &BTreeSet::new(), &existing).is_empty()
+        });
+        if !launches.is_empty() || has_stranded_floating {
             let focus = self.focus_before()?;
-            let occupied: Vec<_> = existing
-                .iter()
-                .map(|w| w.workspace)
-                .chain(monitors.iter().map(|m| m.active.id))
-                .chain(
-                    self.workspaces()?
-                        .into_iter()
-                        .filter(|w| w.windows > 0)
-                        .map(|w| w.id),
-                )
-                .collect();
+            let stage = if launches.is_empty() {
+                0
+            } else {
+                let occupied: Vec<_> = existing
+                    .iter()
+                    .map(|w| w.workspace)
+                    .chain(monitors.iter().map(|m| m.active.id))
+                    .chain(
+                        self.workspaces()?
+                            .into_iter()
+                            .filter(|w| w.windows > 0)
+                            .map(|w| w.id),
+                    )
+                    .collect();
+                let targets: Vec<_> = saved.iter().map(|e| e.workspace).collect();
+                let chosen = env::var("WL_STRAY_WS")
+                    .ok()
+                    .and_then(|s| s.trim().parse::<i32>().ok());
+                planner::stray_workspace(&occupied, &targets, chosen)
+                    .context("no empty normal workspace")?
+            };
             let targets: Vec<_> = saved.iter().map(|e| e.workspace).collect();
-            let chosen = env::var("WL_STRAY_WS")
-                .ok()
-                .and_then(|s| s.trim().parse().ok());
-            let stage = planner::stray_workspace(&occupied, &targets, chosen)
-                .context("no empty normal workspace")?;
             let on = self.query::<Value>("getoption animations:enabled")?["bool"]
                 .as_bool()
                 .context("unknown Hyprland animations option")?;
@@ -502,9 +510,17 @@ impl Hyprland {
                 }
             }
             self.park(run, &mut out.diagnostics)?;
-            if fresh.is_empty() {
+            let live_now = self.windows()?;
+            let stranded = stranded_floating_tiled(ws, saved, &w.known, &fresh, &live_now);
+            if fresh.is_empty() && stranded.is_empty() {
                 continue;
             }
+            let mut to_tile: BTreeSet<usize> = fresh
+                .iter()
+                .copied()
+                .filter(|&i| !saved[i].floating)
+                .collect();
+            to_tile.extend(stranded);
             self.check_view(run.expected)?;
             self.scope(ws, mon, false)?;
             run.expected = ws;
@@ -520,7 +536,7 @@ impl Hyprland {
                     )?;
                 }
             }
-            if fresh.iter().any(|&i| !saved[i].floating) {
+            if !to_tile.is_empty() {
                 let tiled: Vec<_> = w
                     .known
                     .keys()
@@ -528,7 +544,7 @@ impl Hyprland {
                     .map(|&i| (i, &saved[i]))
                     .collect();
                 let mut retry = false;
-                let attempt = self.restore_splits(ws, &w.known, &tiled, &fresh, &mut retry);
+                let attempt = self.restore_splits(ws, &w.known, &tiled, &to_tile, &mut retry);
                 if retry {
                     out.retried.insert(ws);
                     out.diagnostics
@@ -544,7 +560,7 @@ impl Hyprland {
                     }
                     out.diagnostics
                         .push(format!("ws{ws} stopped split reconstruction: {err:#}"));
-                    self.tile_remaining_fresh(ws, saved, &w.known, &fresh, &mut out.diagnostics)?;
+                    self.tile_remaining_fresh(ws, saved, &w.known, &to_tile, &mut out.diagnostics)?;
                 }
             }
         }
@@ -801,6 +817,38 @@ impl Hyprland {
                         retained.get(&i).filter(|r| **r != Rect::of(w)).map(|_| i)
                     })
                     .collect();
+                let needs_browser_check = tiled
+                    .iter()
+                    .any(|&(i, w)| !fresh.contains(&i) && w.extra.contains_key("tabs"));
+                let mut checked_initial = if needs_browser_check {
+                    initial.clone()
+                } else {
+                    Vec::new()
+                };
+                let browser_requests = if needs_browser_check {
+                    browsers::add_identities(&mut checked_initial);
+                    browsers::capture_browser_tabs_with_requests(&mut checked_initial)
+                } else {
+                    HashMap::new()
+                };
+                let probe_windows = if needs_browser_check {
+                    checked_initial.as_slice()
+                } else {
+                    initial.as_slice()
+                };
+                let all_retained_proven = tiled.iter().all(|&(i, w)| {
+                    fresh.contains(&i)
+                        || probe_windows
+                            .iter()
+                            .enumerate()
+                            .find(|(_, c)| c.address == known[&i])
+                            .is_some_and(|(idx, c)| {
+                                retained_proven(w, c, browser_requests.get(&idx).map(Vec::as_slice))
+                            })
+                });
+                if !all_retained_proven {
+                    return None;
+                }
                 let fixed: BTreeMap<_, _> = retained
                     .iter()
                     .filter(|(i, _)| !displaced.contains(i))
@@ -892,26 +940,6 @@ impl Hyprland {
             let mut active = retained.clone();
             if rebuilding {
                 ensure!(read(&active)? == active, "retained geometry changed");
-                for &(i, w) in tiled {
-                    if !fresh.contains(&i) {
-                        let c = initial
-                            .iter()
-                            .find(|c| c.address == known[&i])
-                            .context("tile missing or moved")?;
-                        ensure!(
-                            w.pid == c.pid
-                                && w.address == c.address
-                                && w.class == c.class
-                                && w.extra
-                                    .get("proc_identity")
-                                    .and_then(Value::as_str)
-                                    .is_some_and(
-                                        |id| apps::valid_proc_key(c.pid).as_deref() == Some(id)
-                                    ),
-                            "retained identity not proven"
-                        );
-                    }
-                }
                 for i in insert.difference(fresh) {
                     read(&active)?;
                     before_dispatch()?;
@@ -1074,6 +1102,39 @@ fn layout(diff: &planner::LayoutDiff, missing: usize, retried: bool) -> Value {
     json!({"state":if diff.different.is_empty()&&diff.extra_tiled==0&&missing==0 {"exact"} else {"off"},"retried":retried,"different":diff.different.len(),"extra_tiled":diff.extra_tiled,"missing":missing})
 }
 
+fn retained_proven(w: &Window, c: &Window, browser_requests: Option<&[Vec<String>]>) -> bool {
+    let same_live = w.pid == c.pid
+        && w.address == c.address
+        && w.class == c.class
+        && w.extra
+            .get("proc_identity")
+            .and_then(Value::as_str)
+            .is_some_and(|id| apps::valid_proc_key(c.pid).as_deref() == Some(id));
+    same_live
+        || apps::agent_outcome(w, c).as_deref() == Some("verified")
+        || browsers::outcome_with_requests(w, c, browser_requests).as_deref() == Some("verified")
+}
+
+fn stranded_floating_tiled(
+    ws: i32,
+    saved: &[Window],
+    known: &BTreeMap<usize, String>,
+    fresh: &BTreeSet<usize>,
+    live: &[Window],
+) -> BTreeSet<usize> {
+    known
+        .iter()
+        .filter(|&(&i, addr)| {
+            !saved[i].floating
+                && !fresh.contains(&i)
+                && live
+                    .iter()
+                    .any(|c| c.address == *addr && c.workspace == ws && c.floating)
+        })
+        .map(|(&i, _)| i)
+        .collect()
+}
+
 fn floating_fresh_tiled(
     ws: i32,
     saved: &[Window],
@@ -1098,8 +1159,9 @@ fn floating_fresh_tiled(
 
 #[cfg(test)]
 mod tests {
-    use super::floating_fresh_tiled;
+    use super::{floating_fresh_tiled, retained_proven, stranded_floating_tiled};
     use freeze_thaw_core::model::Window;
+    use serde_json::json;
     use std::collections::{BTreeMap, BTreeSet};
 
     fn win(addr: &str, ws: i32, floating: bool, at: [i32; 2]) -> Window {
@@ -1140,5 +1202,263 @@ mod tests {
             floating_fresh_tiled(23, &saved, &known, &fresh, &live),
             vec![1, 0]
         );
+    }
+
+    #[test]
+    fn stranded_floating_collects_only_non_fresh_saved_tiled_windows_still_floating() {
+        let saved = vec![
+            win("0x1", 23, false, [5274, 12]), // non-fresh, saved tiled, live floating -> include
+            win("0x2", 23, false, [5274, 535]), // fresh, saved tiled, live floating -> skip (already in fresh)
+            win("0x3", 23, false, [4792, 12]),  // non-fresh, saved tiled, live tiled -> skip
+            win("0x4", 23, true, [4000, 12]),   // non-fresh, saved floating, live floating -> skip
+            win("0x5", 23, false, [3852, 12]),  // live on other workspace -> skip
+        ];
+        let known = BTreeMap::from([
+            (0, "0x1".into()),
+            (1, "0x2".into()),
+            (2, "0x3".into()),
+            (3, "0x4".into()),
+            (4, "0x5".into()),
+        ]);
+        let fresh = BTreeSet::from([1]);
+        let live = vec![
+            win("0x1", 23, true, [5760, -12]),
+            win("0x2", 23, true, [5760, -12]),
+            win("0x3", 23, false, [3852, 12]),
+            win("0x4", 23, true, [4000, 12]),
+            win("0x5", 12, true, [3840, -12]),
+        ];
+        assert_eq!(
+            stranded_floating_tiled(23, &saved, &known, &fresh, &live),
+            BTreeSet::from([0])
+        );
+    }
+
+    #[test]
+    fn retained_proven_accepts_verified_post_reboot_browser_and_rejects_unproven_pid_change() {
+        let mut saved = win("0xold", 23, false, [3852, 12]);
+        saved.pid = 111;
+        saved.class = "brave-origin".into();
+        saved.extra.insert("browser_root".into(), json!("/profile"));
+        saved
+            .extra
+            .insert("browser_profile".into(), json!("Default"));
+        saved
+            .extra
+            .insert("tabs".into(), json!(["https://a.invalid/"]));
+        saved.extra.insert("active".into(), json!(0));
+        saved.extra.insert("tab_evidence".into(), json!("journal"));
+
+        let mut live = saved.clone();
+        live.address = "0xnew".into();
+        live.pid = 222;
+        assert!(retained_proven(&saved, &live, None));
+
+        // Plain terminal with different PID/address and no verified agent slot stays unproven.
+        let mut plain_saved = win("0xold_t", 23, false, [4792, 12]);
+        plain_saved.pid = 333;
+        plain_saved.class = "foot".into();
+        let mut plain_live = plain_saved.clone();
+        plain_live.address = "0xnew_t".into();
+        plain_live.pid = 444;
+        assert!(!retained_proven(&plain_saved, &plain_live, None));
+    }
+
+    #[test]
+    fn restore_unfloats_stranded_offscreen_saved_tiled_windows_when_nothing_needs_relaunch() {
+        use crate::hypr::Hyprland;
+        use std::{
+            io::{Read, Write},
+            os::unix::net::UnixListener,
+            sync::{
+                Arc, Mutex,
+                atomic::{AtomicBool, Ordering},
+            },
+            thread,
+            time::Duration,
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "ft-restore-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock_path = dir.join(".socket.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+
+        #[derive(Clone)]
+        struct FakeState {
+            clients: Vec<serde_json::Value>,
+            active_ws: i32,
+            focused_addr: String,
+            dispatches: Vec<String>,
+        }
+
+        let state = Arc::new(Mutex::new(FakeState {
+            clients: vec![
+                json!({
+                    "address": "0x1000", "mapped": true, "class": "brave-origin",
+                    "title": "Right Browser", "floating": false,
+                    "at": [3852, 12], "size": [1896, 1032], "pid": 100,
+                    "workspace": {"id": 23}, "monitor": 2
+                }),
+                json!({
+                    "address": "0x1001", "mapped": true, "class": "foot",
+                    "title": "Moved Chat", "floating": false,
+                    "at": [1588, 535], "size": [320, 509], "pid": 101,
+                    "workspace": {"id": 1}, "monitor": 0
+                }),
+                json!({
+                    "address": "0x1002", "mapped": true, "class": "foot",
+                    "title": "Top Right Term", "floating": true,
+                    "at": [5760, -12], "size": [1920, 1080], "pid": 102,
+                    "workspace": {"id": 23}, "monitor": 2
+                }),
+                json!({
+                    "address": "0x1003", "mapped": true, "class": "foot",
+                    "title": "Bottom Right Term", "floating": true,
+                    "at": [5760, -12], "size": [1920, 1080], "pid": 103,
+                    "workspace": {"id": 23}, "monitor": 2
+                }),
+            ],
+            active_ws: 1,
+            focused_addr: "0x1001".into(),
+            dispatches: Vec::new(),
+        }));
+        let stop = Arc::new(AtomicBool::new(false));
+        let srv_state = Arc::clone(&state);
+        let srv_stop = Arc::clone(&stop);
+        let handle = thread::spawn(move || {
+            while !srv_stop.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let mut buf = [0u8; 4096];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                        let mut st = srv_state.lock().unwrap();
+                        let reply = if req == "j/clients" {
+                            serde_json::to_string(&st.clients).unwrap()
+                        } else if req == "j/monitors" {
+                            let active_ws = st.active_ws;
+                            serde_json::to_string(&json!([
+                                {"id": 0, "name": "HDMI-A-1", "x": 0, "y": 0, "focused": active_ws == 1, "activeWorkspace": {"id": 1}},
+                                {"id": 2, "name": "DP-3", "x": 3840, "y": 0, "focused": active_ws == 23, "activeWorkspace": {"id": 23}}
+                            ]))
+                            .unwrap()
+                        } else if req == "j/workspaces" {
+                            serde_json::to_string(&json!([
+                                {"id": 1, "monitor": "HDMI-A-1", "windows": 1},
+                                {"id": 23, "monitor": "DP-3", "windows": 3}
+                            ]))
+                            .unwrap()
+                        } else if req == "j/activeworkspace" {
+                            serde_json::to_string(&json!({"id": st.active_ws})).unwrap()
+                        } else if req == "j/activewindow" {
+                            serde_json::to_string(&json!({"address": st.focused_addr})).unwrap()
+                        } else if req == "j/getoption animations:enabled" {
+                            serde_json::to_string(&json!({"bool": false})).unwrap()
+                        } else if let Some(cmd) = req.strip_prefix("/dispatch ") {
+                            st.dispatches.push(cmd.to_string());
+                            if cmd.contains(r#"workspace = "23""#) {
+                                st.active_ws = 23;
+                            } else if cmd.contains(r#"workspace = "1""#) {
+                                st.active_ws = 1;
+                            } else if cmd.starts_with("hl.dsp.focus({ window=") {
+                                for c in &st.clients {
+                                    let addr = c["address"].as_str().unwrap().to_string();
+                                    if cmd.contains(&format!("address:{addr}")) {
+                                        st.focused_addr = addr;
+                                        break;
+                                    }
+                                }
+                            } else if cmd.contains(r#"hl.dsp.window.float({ action = "disable""#) {
+                                for c in &mut st.clients {
+                                    let addr = c["address"].as_str().unwrap().to_string();
+                                    if cmd.contains(&format!("address:{addr}")) {
+                                        c["floating"] = json!(false);
+                                    }
+                                }
+                            } else if cmd.contains(r#"hl.dsp.window.float({ action = "enable""#) {
+                                for c in &mut st.clients {
+                                    let addr = c["address"].as_str().unwrap().to_string();
+                                    if cmd.contains(&format!("address:{addr}")) {
+                                        c["floating"] = json!(true);
+                                    }
+                                }
+                            }
+                            "ok".to_string()
+                        } else {
+                            "ok".to_string()
+                        };
+                        let _ = stream.write_all(reply.as_bytes());
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let mut s0 = win("0xold0", 23, false, [3852, 12]);
+        s0.size = [926, 1032];
+        s0.class = "brave-origin".into();
+        s0.title = "Right Browser".into();
+        s0.monitor = 2;
+        s0.monitor_name = "DP-3".into();
+
+        let mut s1 = win("0xold1", 23, false, [4792, 12]);
+        s1.size = [468, 1032];
+        s1.class = "foot".into();
+        s1.title = "Moved Chat".into();
+        s1.monitor = 2;
+        s1.monitor_name = "DP-3".into();
+
+        let mut s2 = win("0xold2", 23, false, [5274, 12]);
+        s2.size = [474, 509];
+        s2.class = "foot".into();
+        s2.title = "Top Right Term".into();
+        s2.monitor = 2;
+        s2.monitor_name = "DP-3".into();
+
+        let mut s3 = win("0xold3", 23, false, [5274, 535]);
+        s3.size = [474, 509];
+        s3.class = "foot".into();
+        s3.title = "Bottom Right Term".into();
+        s3.monitor = 2;
+        s3.monitor_name = "DP-3".into();
+
+        let hypr = Hyprland::from_socket(sock_path);
+        let outcome = hypr.restore(&[s0, s1, s2, s3], &[23]).unwrap();
+
+        stop.store(true, Ordering::Relaxed);
+        handle.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let st = state.lock().unwrap();
+        let unfloats: Vec<&str> = st
+            .dispatches
+            .iter()
+            .filter(|d| d.contains(r#"hl.dsp.window.float({ action = "disable""#))
+            .map(String::as_str)
+            .collect();
+        assert!(
+            unfloats.ends_with(&[
+                r#"hl.dsp.window.float({ action = "disable", window="address:0x1002" })"#,
+                r#"hl.dsp.window.float({ action = "disable", window="address:0x1003" })"#,
+            ]),
+            "expected both stranded offscreen ws23 terminals to be unfloated in saved order; got={unfloats:?}, diagnostics={:?}",
+            outcome.diagnostics
+        );
+        // Both stranded windows are now tiled in the fake compositor, and slot1 stayed on ws1.
+        assert_eq!(st.clients[0]["floating"], json!(false));
+        assert_eq!(st.clients[2]["floating"], json!(false));
+        assert_eq!(st.clients[3]["floating"], json!(false));
+        assert_eq!(st.clients[1]["workspace"]["id"], json!(1));
     }
 }
