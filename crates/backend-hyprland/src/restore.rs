@@ -389,9 +389,10 @@ impl Hyprland {
         let now = self.monitors()?;
         let mut errors = vec![];
         for old in original {
-            if now
-                .iter()
-                .any(|m| m.name == old.name && m.active.id != old.active.id)
+            if old.active.id > 0
+                && now
+                    .iter()
+                    .any(|m| m.name == old.name && m.active.id != old.active.id)
                 && let Err(e) = self.scope(old.active.id, Some(&old.name), false)
             {
                 errors.push(e.to_string());

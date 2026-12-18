@@ -52,8 +52,12 @@ pub struct Monitor {
     #[serde(rename = "activeWorkspace")]
     pub active: Workspace,
 }
+fn optional_workspace_id<'de, D: serde::Deserializer<'de>>(d: D) -> Result<i32, D::Error> {
+    Ok(Option::<i32>::deserialize(d)?.unwrap_or(0))
+}
 #[derive(Debug, Deserialize)]
 pub struct Workspace {
+    #[serde(default, deserialize_with = "optional_workspace_id")]
     pub id: i32,
     #[serde(default)]
     pub windows: usize,
@@ -93,5 +97,27 @@ mod tests {
         assert_eq!(json["document_path"], "/Users/example/Notes/plan Ω.txt");
         let restored: Window = serde_json::from_value(json).unwrap();
         assert_eq!(restored.document_path, window.document_path);
+    }
+
+    #[test]
+    fn special_workspace_without_numeric_id_decodes_as_untracked() {
+        // Hyprland 0.57+ omits `id` on special workspaces such as special:scratchpad.
+        let special: super::Workspace = serde_json::from_str(
+            r#"{"address":"special:scratchpad","type":"special","name":"special:scratchpad","monitor":"DP-2","windows":1}"#,
+        )
+        .unwrap();
+        assert_eq!(special.id, 0);
+        assert_eq!(special.windows, 1);
+
+        let null_id: super::Workspace =
+            serde_json::from_str(r#"{"id":null,"name":"special:magic"}"#).unwrap();
+        assert_eq!(null_id.id, 0);
+
+        let w = Window {
+            class: "foot".into(),
+            workspace: special.id,
+            ..Default::default()
+        };
+        assert!(!super::tracked(&w));
     }
 }

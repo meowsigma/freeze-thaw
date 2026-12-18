@@ -45,7 +45,8 @@ struct Client {
     size: [i32; 2],
     pid: i64,
     workspace: Workspace,
-    monitor: i32,
+    #[serde(default)]
+    monitor: Option<i32>,
 }
 impl Hyprland {
     pub fn connect() -> Result<Self> {
@@ -285,7 +286,7 @@ impl Hyprland {
                 size: c.size,
                 pid: u32::try_from(c.pid).unwrap_or(0),
                 workspace: c.workspace.id,
-                monitor: c.monitor,
+                monitor: c.monitor.unwrap_or(-1),
                 ..Default::default()
             })
             .collect())
