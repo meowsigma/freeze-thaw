@@ -115,6 +115,263 @@ fn counted(n: usize) -> Snapshot {
     d.windows.resize(n, d.windows[0].clone());
     d
 }
+
+fn captured(at: chrono::DateTime<Local>) -> Snapshot {
+    Snapshot {
+        saved: at.format("%F %T").to_string(),
+        ..counted(2)
+    }
+}
+
+#[test]
+fn login_prefers_newer_complete_autosave_but_manual_resolution_keeps_freeze() {
+    let temp = Temp::new();
+    let s = &temp.0;
+    let now = Local::now();
+    let old = now - chrono::Duration::minutes(2);
+    // This autosave slot started before the freeze and was refreshed after it.
+    let auto = s.snapshot("autosaves", &captured(now), old, None).unwrap();
+    let freeze = s
+        .snapshot(
+            "freezes",
+            &captured(old),
+            old + chrono::Duration::minutes(1),
+            None,
+        )
+        .unwrap();
+    let mut warnings = vec![];
+    assert_eq!(
+        s.resolve_login_source(None, &mut warnings)
+            .unwrap()
+            .unwrap()
+            .0,
+        auto
+    );
+    assert_eq!(s.source().unwrap(), freeze);
+}
+
+#[test]
+fn login_respects_explicit_use_of_the_latest_freeze() {
+    let temp = Temp::new();
+    let s = &temp.0;
+    let now = Local::now();
+    let old = now - chrono::Duration::minutes(2);
+    s.freeze(&captured(old), old).unwrap();
+    let freeze = s.source().unwrap();
+    let auto = s.snapshot("autosaves", &captured(now), now, None).unwrap();
+    s.select(&freeze).unwrap();
+    assert_eq!(
+        s.resolve_login_source(None, &mut vec![])
+            .unwrap()
+            .unwrap()
+            .0,
+        freeze
+    );
+    assert_eq!(
+        s.resolve_login_source(Some(&auto), &mut vec![])
+            .unwrap()
+            .unwrap()
+            .0,
+        auto
+    );
+    s.freeze(&captured(now), now).unwrap();
+    s.undo_at(now).unwrap();
+    assert_eq!(
+        s.resolve_login_source(None, &mut vec![])
+            .unwrap()
+            .unwrap()
+            .0,
+        freeze
+    );
+}
+
+#[test]
+fn login_respects_legacy_use_of_the_latest_freeze() {
+    let temp = Temp::new();
+    let s = &temp.0;
+    let now = Local::now();
+    let old = now - chrono::Duration::minutes(2);
+    s.freeze(&captured(old), old).unwrap();
+    let freeze = s.source().unwrap();
+    let auto = s.snapshot("autosaves", &captured(now), now, None).unwrap();
+    // Older releases represented `use` on the latest freeze as an empty
+    // current with a matching undo action. The file itself wasn't recorded.
+    s.put("undo.json", &json!({"action":"use","prev":""}))
+        .unwrap();
+    assert_eq!(
+        s.resolve_login_source(None, &mut vec![])
+            .unwrap()
+            .unwrap()
+            .0,
+        freeze
+    );
+    s.undo_at(now).unwrap();
+    assert_eq!(
+        s.resolve_login_source(None, &mut vec![])
+            .unwrap()
+            .unwrap()
+            .0,
+        auto
+    );
+}
+
+#[test]
+fn login_skips_newer_incomplete_and_corrupt_candidates() {
+    let temp = Temp::new();
+    let s = &temp.0;
+    let now = Local::now();
+    let old = now - chrono::Duration::minutes(10);
+    let auto = s.snapshot("autosaves", &captured(old), old, None).unwrap();
+    for (minutes, metadata) in [
+        (1, json!({"foreground_unknown": true})),
+        (2, json!({"agent_failed": true})),
+        (3, json!({"agent_slot": {"confidence": "directory_only"}})),
+        (4, json!({"tab_evidence": "inferred"})),
+        (5, json!({"browser_root": "/synthetic"})),
+        (
+            6,
+            json!({"browser_root": "/synthetic", "tabs": ["brave://newtab/"], "active": 0}),
+        ),
+    ] {
+        let at = old + chrono::Duration::minutes(minutes);
+        let mut d = captured(at);
+        d.windows[0].extra = serde_json::from_value(metadata).unwrap();
+        s.snapshot("autosaves", &d, at, None).unwrap();
+    }
+    let mut partial = captured(now);
+    partial
+        .extra
+        .insert("recovery_incomplete".into(), json!(true));
+    let partial = s.snapshot("freezes", &partial, now, None).unwrap();
+    s.set("autosaves/corrupt.json", "not json").unwrap();
+    let mut warnings = vec![];
+    assert_eq!(
+        s.resolve_login_source(None, &mut warnings)
+            .unwrap()
+            .unwrap()
+            .0,
+        auto
+    );
+    assert_eq!(
+        warnings
+            .iter()
+            .filter(|w| w.contains("incomplete snapshot"))
+            .count(),
+        7
+    );
+    assert!(warnings.iter().any(|w| w.contains("invalid snapshot")));
+    assert_eq!(
+        s.resolve_login_source(Some(&partial), &mut vec![])
+            .unwrap()
+            .unwrap()
+            .0,
+        partial
+    );
+    assert_eq!(s.source().unwrap(), partial);
+}
+
+#[test]
+fn newest_complete_manual_capture_is_eligible_at_login() {
+    let temp = Temp::new();
+    let s = &temp.0;
+    let now = Local::now();
+    let auto = s.snapshot("autosaves", &captured(now), now, None).unwrap();
+    let mut manual = captured(now);
+    manual
+        .extra
+        .insert("recovery_incomplete".into(), json!(false));
+    manual.windows[0].extra = serde_json::from_value(json!({
+        "browser_root": "/synthetic", "tabs": ["https://example.test"], "active": 0
+    }))
+    .unwrap();
+    let freeze = s.snapshot("freezes", &manual, now, None).unwrap();
+    assert_eq!(
+        s.resolve_login_source(None, &mut vec![])
+            .unwrap()
+            .unwrap()
+            .0,
+        freeze
+    );
+    fs::remove_file(auto).unwrap();
+    assert_eq!(
+        s.resolve_login_source(None, &mut vec![])
+            .unwrap()
+            .unwrap()
+            .0,
+        freeze
+    );
+}
+
+#[test]
+fn login_does_not_assume_a_legacy_agent_command_proves_the_saved_session() {
+    let temp = Temp::new();
+    let s = &temp.0;
+    let now = Local::now();
+    let mut legacy = captured(now);
+    legacy.windows[0].shell_cmd = Some("hermes --resume 20000101_000000_deadbeef".into());
+    let legacy = s.snapshot("autosaves", &legacy, now, None).unwrap();
+    assert!(s.resolve_login_source(None, &mut vec![]).unwrap().is_none());
+    s.select(&legacy).unwrap();
+    assert_eq!(
+        s.resolve_login_source(None, &mut vec![])
+            .unwrap()
+            .unwrap()
+            .0,
+        legacy
+    );
+}
+
+#[test]
+fn equal_window_count_incomplete_autosave_cannot_overwrite_complete_generation() {
+    let temp = Temp::new();
+    let s = &temp.0;
+    let now = Local::now();
+    let good = s.snapshot("autosaves", &captured(now), now, None).unwrap();
+    let bytes = fs::read(&good).unwrap();
+    for minute in [2, 4] {
+        let at = now + chrono::Duration::minutes(minute);
+        let mut partial = captured(at);
+        partial
+            .extra
+            .insert("recovery_incomplete".into(), json!(true));
+        assert!(s.autosave(partial, at).unwrap());
+    }
+    assert_eq!(fs::read(&good).unwrap(), bytes);
+    assert_eq!(s.list("autosaves").len(), 2);
+    assert_eq!(
+        s.resolve_login_source(None, &mut vec![])
+            .unwrap()
+            .unwrap()
+            .0,
+        good
+    );
+}
+
+#[test]
+fn incomplete_generations_cannot_displace_complete_autosaves_during_thinning() {
+    let temp = Temp::new();
+    let s = &temp.0;
+    let now = Local
+        .with_ymd_and_hms(2026, 12, 15, 12, 0, 0)
+        .single()
+        .unwrap();
+    let mut good = vec![];
+    for hours in [4, 3] {
+        let at = now - chrono::Duration::hours(hours) - chrono::Duration::minutes(20);
+        good.push(s.snapshot("autosaves", &captured(at), at, None).unwrap());
+        let at = at + chrono::Duration::minutes(10);
+        let mut partial = captured(at);
+        partial.windows[0]
+            .extra
+            .insert("agent_failed".into(), json!(true));
+        s.snapshot("autosaves", &partial, at, None).unwrap();
+    }
+    s.prune_autos(now, None).unwrap();
+    assert!(good.iter().all(|p| p.is_file()));
+    s.prune_autos(now + chrono::Duration::days(10), None)
+        .unwrap();
+    assert_eq!(s.list("autosaves"), [good.pop().unwrap()]);
+}
 #[test]
 fn selected_autosave_is_content_pinned() {
     let temp = Temp::new();
