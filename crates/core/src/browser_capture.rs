@@ -1,8 +1,9 @@
 use crate::{matching::browser_title, model::Window, snss};
 use serde_json::json;
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 fn decode_percent(input: &str) -> String {
@@ -70,43 +71,87 @@ pub fn valid_url(s: &str) -> bool {
 }
 /// Capture only unambiguous journal windows, after platform-specific profile discovery.
 pub fn capture_browser_tabs(wins: &mut [Window]) {
-    let mut groups = HashMap::<(PathBuf, Option<String>), Vec<usize>>::new();
-    for (i, w) in wins.iter().enumerate() {
-        if let Some(root) = w.extra.get("browser_root").and_then(|v| v.as_str()) {
-            let profile = w
-                .extra
-                .get("browser_profile")
-                .and_then(|v| v.as_str())
-                .map(str::to_owned);
-            groups
-                .entry((PathBuf::from(root), profile))
-                .or_default()
-                .push(i);
+    capture_with_retry(wins, std::thread::sleep);
+}
+
+fn capture_with_retry(wins: &mut [Window], mut wait: impl FnMut(Duration)) {
+    // A single shared budget, regardless of the number of windows or profiles.
+    for delay in [0, 100, 250, 550] {
+        if delay != 0 {
+            wait(Duration::from_millis(delay));
+        }
+        // Match against the original profile hints on every attempt. Do not
+        // promote a profile inferred on an earlier pass to a new input hint.
+        let mut attempt = wins.to_vec();
+        let complete = capture_matching_journal(&mut attempt, |_, _, _| true);
+        if complete || delay == 550 {
+            wins.clone_from_slice(&attempt);
+            break;
         }
     }
-    for ((root, name), group) in groups {
-        let mut journals = HashMap::<String, Vec<_>>::new();
-        for (name, row) in snss::session_windows(&root, name.as_deref()) {
-            if row.tabs.iter().all(|t| valid_url(&t.url)) {
-                journals
-                    .entry(browser_title(&tab_title(&row.tabs[row.active])))
-                    .or_default()
-                    .push((name, row));
+}
+
+/// A one-shot read for callers that already poll. The predicate is applied
+/// only after correlation, so excluded rows still count toward ambiguity.
+pub fn capture_matching_journal(
+    wins: &mut [Window],
+    allow: impl Fn(&Path, &str, i32) -> bool,
+) -> bool {
+    let mut roots = HashMap::<PathBuf, Vec<usize>>::new();
+    for (i, w) in wins.iter().enumerate() {
+        if let Some(root) = w.extra.get("browser_root").and_then(|v| v.as_str()) {
+            roots.entry(PathBuf::from(root)).or_default().push(i);
+        }
+    }
+    let mut complete = true;
+    for (root, indices) in roots {
+        let mut known = HashMap::<(String, String), Vec<usize>>::new();
+        let mut unknown = HashMap::<String, Vec<usize>>::new();
+        let mut profiles = BTreeSet::new();
+        for i in indices {
+            let w = &mut wins[i];
+            for key in ["tabs", "tab_titles", "active", "tab_evidence"] {
+                w.extra.remove(key);
+            }
+            let title = browser_title(&w.title);
+            if let Some(name) = w.extra.get("browser_profile").and_then(|v| v.as_str()) {
+                profiles.insert(name.to_owned());
+                known.entry((name.into(), title)).or_default().push(i);
+            } else {
+                unknown.entry(title).or_default().push(i);
             }
         }
-        let mut counts = HashMap::new();
-        for &i in &group {
-            *counts.entry(browser_title(&wins[i].title)).or_insert(0) += 1;
+        if !unknown.is_empty() {
+            profiles.extend(snss::profile_names(&root));
         }
-        for i in group {
-            let w = &mut wins[i];
-            let title = browser_title(&w.title);
-            if !title.is_empty()
-                && let Some(rows) = journals.get(&title)
-                && rows.len() == counts[&title]
-                && rows.iter().all(|r| r == &rows[0])
+        let mut journals = HashMap::<(String, String), Vec<_>>::new();
+        let mut readable = true;
+        for name in profiles {
+            if let Some(rows) = snss::profile_windows(&root, &name) {
+                for (id, row) in rows {
+                    let title = browser_title(&tab_title(&row.tabs[row.active]));
+                    journals.entry((name.clone(), title)).or_default().push((name.clone(), id, row));
+                }
+            } else {
+                readable = false;
+            }
+        }
+        let mut assign = |title: &str, indices: Vec<usize>, rows: Vec<(String, i32, snss::Session)>| {
+            if title.is_empty() || rows.len() != indices.len() {
+                complete = false;
+                return;
+            }
+            let (name, _, row) = &rows[0];
+            if !row.tabs.iter().all(|t| valid_url(&t.url))
+                || !rows.iter().all(|(n, id, other)| n == name && other == row && allow(&root, n, *id))
             {
-                let (name, row) = &rows[0];
+                complete = false;
+                return;
+            }
+            let inferred = row.tabs.iter().any(|t| t.inferred);
+            complete &= !inferred;
+            for i in indices {
+                let w = &mut wins[i];
                 w.extra.insert("browser_profile".into(), json!(name));
                 w.extra.insert(
                     "tabs".into(),
@@ -119,13 +164,25 @@ pub fn capture_browser_tabs(wins: &mut [Window]) {
                 w.extra.insert("active".into(), json!(row.active));
                 w.extra.insert(
                     "tab_evidence".into(),
-                    json!(if row.tabs.iter().any(|t| t.inferred) {
-                        "inferred"
-                    } else {
-                        "journal"
-                    }),
+                    json!(if inferred { "inferred" } else { "journal" }),
                 );
             }
+        };
+        for (key, indices) in known {
+            // Reserve this profile/title even if its live and disk counts do
+            // not match; an unknown-profile window cannot borrow those rows.
+            let rows = journals.remove(&key).unwrap_or_default();
+            assign(&key.1, indices, rows);
+        }
+        for (title, indices) in unknown {
+            let rows = if readable {
+                journals.iter_mut().filter(|((_, t), _)| t == &title)
+                    .flat_map(|(_, rows)| std::mem::take(rows)).collect()
+            } else {
+                vec![]
+            };
+            assign(&title, indices, rows);
         }
     }
+    complete
 }

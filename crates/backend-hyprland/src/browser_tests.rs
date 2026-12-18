@@ -64,6 +64,131 @@ fn rejects_corrupt_header_and_complete_malformed_navigation() {
     record(&mut x, 6, &ints(&[100, 0, 0]));
     assert!(snss::parse(&x).is_none());
 }
+
+struct TestJournal(std::path::PathBuf);
+
+impl TestJournal {
+    fn new() -> Self {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "ft-snss-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(dir.join("Default/Sessions")).unwrap();
+        Self(dir)
+    }
+
+    fn write(&self, file: &str, data: &[u8]) {
+        std::fs::write(self.0.join("Default").join(file), data).unwrap();
+    }
+}
+
+impl Drop for TestJournal {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn journal() -> Vec<u8> {
+    let mut x = b"SNSS\x03\0\0\0".to_vec();
+    record(&mut x, 0, &ints(&[5, 101]));
+    record(&mut x, 2, &ints(&[101, 0]));
+    record(&mut x, 8, &ints(&[5, 0]));
+    nav(&mut x, 101, 0, "https://a.invalid/", "Synthetic A");
+    x
+}
+
+#[test]
+fn live_file_with_partial_command_is_not_complete_evidence() {
+    let dir = TestJournal::new();
+    let mut x = journal();
+    record(&mut x, 0, &ints(&[5, 102]));
+    x.truncate(x.len() - 3);
+    dir.write("Sessions/Session_1", &x);
+    assert!(snss::session_windows(&dir.0, Some("Default")).is_empty());
+}
+
+#[test]
+fn unknown_profile_cannot_reuse_row_already_matched_to_a_known_profile() {
+    use freeze_thaw_core::{browser_capture::capture_browser_tabs, model::Window};
+    use serde_json::json;
+    let dir = TestJournal::new();
+    dir.write("Sessions/Session_1", &journal());
+    let mut window = Window {
+        title: "Synthetic A - Chromium".into(),
+        ..Default::default()
+    };
+    window.extra.insert("browser_root".into(), json!(dir.0));
+    let mut known = window.clone();
+    known.extra.insert("browser_profile".into(), json!("Default"));
+    let mut windows = [known, window];
+    capture_browser_tabs(&mut windows);
+    assert_eq!(windows[0].extra.get("tabs"), Some(&json!(["https://a.invalid/"])));
+    assert!(!windows[1].extra.contains_key("tabs"));
+}
+
+#[test]
+fn singleton_startup_flag_does_not_hide_a_different_live_profile() {
+    use freeze_thaw_core::model::Window;
+    use serde_json::json;
+    let dir = TestJournal::new();
+    let secondary = dir.0.join("Profile 1/Sessions");
+    std::fs::create_dir_all(&secondary).unwrap();
+    std::fs::write(secondary.join("Session_1"), journal()).unwrap();
+    let mut windows = [Window {
+        class: "chromium".into(),
+        title: "Synthetic A - Chromium".into(),
+        cmd: Some(vec![
+            "chromium".into(),
+            format!("--user-data-dir={}", dir.0.display()),
+            "--profile-directory=Default".into(),
+        ]),
+        ..Default::default()
+    }];
+    browsers::capture_browser_tabs(&mut windows);
+    assert_eq!(windows[0].extra.get("browser_profile"), Some(&json!("Profile 1")));
+    assert_eq!(windows[0].extra.get("tab_evidence"), Some(&json!("journal")));
+}
+
+#[test]
+fn explicit_restore_waits_for_a_new_complete_matching_row() {
+    use browsers::{ExplicitJournal, Profile};
+    use freeze_thaw_core::model::Window;
+    use serde_json::json;
+
+    let dir = TestJournal::new();
+    let stale = journal();
+    dir.write("Sessions/Session_1", &stale);
+    let profile = Profile { root: dir.0.clone(), name: Some("Default".into()) };
+    let baseline = ExplicitJournal::before_launch(&profile, |_| panic!("unexpected retry")).unwrap();
+    let mut wrong = Window {
+        title: "Synthetic A - Chromium".into(),
+        address: "wrong".into(),
+        ..Default::default()
+    };
+    wrong.extra.insert("browser_root".into(), json!(dir.0));
+    let mut wanted = wrong.clone();
+    wanted.extra.insert("tabs".into(), json!(["https://a.invalid/"]));
+    let mut correct = wrong.clone();
+    correct.address = "correct".into();
+    correct.title = "Synthetic B - Chromium".into();
+    assert!(baseline.find(&wanted, &profile, vec![wrong.clone()], |_| true).is_none());
+
+    let mut flushed = stale;
+    record(&mut flushed, 0, &ints(&[6, 102]));
+    record(&mut flushed, 2, &ints(&[102, 0]));
+    record(&mut flushed, 8, &ints(&[6, 0]));
+    nav(&mut flushed, 102, 0, "https://a.invalid/", "Synthetic B");
+    dir.write("Sessions/Session_1", &flushed[..flushed.len() - 1]);
+    assert!(baseline.find(&wanted, &profile, vec![wrong.clone(), correct.clone()], |_| true).is_none());
+    dir.write("Sessions/Session_1", &flushed);
+    assert_eq!(
+        baseline.find(&wanted, &profile, vec![wrong, correct], |_| true).unwrap().address,
+        "correct"
+    );
+}
 #[test]
 #[ignore = "requires approved local profiles; reads only session journals"]
 fn owner_snss_counts_only() {
@@ -287,7 +412,7 @@ fn missing_navigation_or_selection_is_not_a_confirmed_browser_page() {
 }
 
 #[test]
-fn browser_launch_strips_restart_flag_and_matches_saved_tab_titles() {
+fn browser_launch_strips_restart_flag() {
     use crate::browsers::{Mode, Profile};
     use freeze_thaw_core::model::Window;
     use serde_json::json;
@@ -295,7 +420,7 @@ fn browser_launch_strips_restart_flag_and_matches_saved_tab_titles() {
 
     let mut w = Window {
         class: "brave-origin".into(),
-        title: "caffeine bot - Brave Origin".into(),
+        title: "Synthetic A - Brave Origin".into(),
         workspace: 3,
         pid: 10,
         address: "a".into(),
@@ -309,10 +434,8 @@ fn browser_launch_strips_restart_flag_and_matches_saved_tab_titles() {
     };
     w.extra.insert(
         "tabs".into(),
-        json!(["https://vren.io/a/goonbot/#today", "https://chatgpt.com/"]),
+        json!(["https://a.invalid/", "https://b.invalid/"]),
     );
-    w.extra
-        .insert("tab_titles".into(), json!(["Goonbot", "caffeine bot"]));
     let profile = Profile {
         root: PathBuf::from("/tmp/brave"),
         name: Some("Default".into()),
@@ -321,22 +444,6 @@ fn browser_launch_strips_restart_flag_and_matches_saved_tab_titles() {
     let window = browsers::launch_args(&w, &profile, Mode::Window).unwrap();
     assert!(!idle.iter().any(|a| a == "--restart"));
     assert!(!window.iter().any(|a| a == "--restart"));
-    assert!(browsers::saved_tab_title_matches(
-        &w,
-        "Goonbot - Brave Origin"
-    ));
-    assert!(browsers::saved_tab_title_matches(
-        &w,
-        "caffeine bot - Brave Origin"
-    ));
-    assert!(!browsers::saved_tab_title_matches(
-        &w,
-        "New Tab - Brave Origin"
-    ));
-    assert!(!browsers::saved_tab_title_matches(
-        &w,
-        "FPV Simulator Setup - Google Gemini - Brave Origin"
-    ));
 }
 
 #[test]

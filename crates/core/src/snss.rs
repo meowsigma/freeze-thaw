@@ -62,7 +62,11 @@ fn navigation(d: &[u8]) -> Option<(i32, i32, Tab)> {
         },
     ))
 }
-pub fn parse(mut d: &[u8]) -> Option<Vec<Session>> {
+pub fn parse(d: &[u8]) -> Option<Vec<Session>> {
+    Some(parse_rows(d, false)?.into_iter().map(|(_, row)| row).collect())
+}
+
+fn parse_rows(mut d: &[u8], complete: bool) -> Option<Vec<(i32, Session)>> {
     if d.get(..4)? != b"SNSS" || !matches!(i32_at(d, 4)?, 1 | 3) {
         return None;
     }
@@ -135,6 +139,9 @@ pub fn parse(mut d: &[u8]) -> Option<Vec<Session>> {
             _ => {}
         }
     }
+    if complete && !d.is_empty() {
+        return None;
+    }
     let mut rows = BTreeMap::<_, Vec<_>>::new();
     for (tab, h) in tabs {
         let Some(win) = h.window.filter(|w| !closed.contains(w)) else {
@@ -167,56 +174,80 @@ pub fn parse(mut d: &[u8]) -> Option<Vec<Session>> {
                     rows[0].2.inferred = true;
                 }
                 let active = selection.unwrap_or(0);
-                Session {
-                    tabs: rows.into_iter().map(|(_, _, t)| t).collect(),
-                    active,
-                }
+                (
+                    win,
+                    Session {
+                        tabs: rows.into_iter().map(|(_, _, t)| t).collect(),
+                        active,
+                    },
+                )
             })
             .collect(),
     )
 }
 
 pub fn session_windows(root: &Path, profile: Option<&str>) -> Vec<(String, Session)> {
-    let dirs = if let Some(p) = profile {
-        vec![root.join(p)]
-    } else {
-        fs::read_dir(root)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|e| e.path())
-            .collect()
+    let profiles = profile.map_or_else(|| profile_names(root), |p| vec![p.to_owned()]);
+    profiles
+        .into_iter()
+        .flat_map(|name| {
+            profile_windows(root, &name)
+                .unwrap_or_default()
+                .into_iter()
+                .map(move |(_, row)| (name.clone(), row))
+        })
+        .collect()
+}
+
+pub(crate) fn profile_names(root: &Path) -> Vec<String> {
+    fs::read_dir(root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.path().is_dir())
+        .filter_map(|e| e.file_name().into_string().ok())
+        .collect()
+}
+
+/// `None` means the current journal could not be read reliably, not that it was empty.
+pub fn profile_windows(root: &Path, profile: &str) -> Option<Vec<(i32, Session)>> {
+    newest_session(&root.join(profile).join("Sessions")).ok()?
+        .map_or_else(|| Some(vec![]), |(path, len, modified)| {
+            if len > MAX {
+                return None;
+            }
+            let mut f = fs::File::open(path).ok()?;
+            let mut buf = Vec::new();
+            (&mut f).take(len + 1).read_to_end(&mut buf).ok()?;
+            let end = f.metadata().ok()?;
+            if buf.len() as u64 != len || end.len() != len || end.modified().ok()? != modified {
+                return None;
+            }
+            parse_rows(&buf, true)
+        })
+}
+
+fn newest_session(dir: &Path) -> std::io::Result<Option<(std::path::PathBuf, u64, std::time::SystemTime)>> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
     };
-    let mut result = vec![];
-    for p in dirs {
-        let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+    let mut newest = None;
+    for e in entries {
+        let e = e?;
+        let name = e.file_name();
+        let Some(suffix) = name.to_str().and_then(|n| n.strip_prefix("Session_")) else {
             continue;
         };
-        let newest = fs::read_dir(p.join("Sessions"))
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter_map(|e| {
-                let f = e.file_name();
-                let suffix = f.to_str()?.strip_prefix("Session_")?;
-                if suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_digit()) {
-                    return None;
-                }
-                let m = e.metadata().ok()?;
-                m.is_file()
-                    .then_some((m.modified().ok()?, f, e.path(), m.len()))
-            })
-            .max();
-        let Some((_, _, path, len)) = newest.filter(|(_, _, _, len)| *len <= MAX) else {
+        if suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_digit()) {
             continue;
-        };
-        let mut buf = Vec::new();
-        if let Ok(f) = fs::File::open(path)
-            && f.take(len).read_to_end(&mut buf).is_ok()
-            && let Some(windows) = parse(&buf)
-        {
-            result.extend(windows.into_iter().map(|w| (name.to_owned(), w)));
+        }
+        let metadata = e.metadata()?;
+        if metadata.is_file() {
+            let row = (metadata.modified()?, e.path(), metadata.len());
+            newest = Some(newest.map_or(row.clone(), |old| row.max(old)));
         }
     }
-    result
+    Ok(newest.map(|(modified, path, len)| (path, len, modified)))
 }

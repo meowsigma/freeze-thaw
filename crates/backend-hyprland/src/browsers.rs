@@ -5,9 +5,10 @@ use crate::{
 use anyhow::Result;
 use freeze_thaw_core::{
     backend::{Backend, Placement},
-    browser_capture::valid_url,
+    browser_capture::{capture_matching_journal, valid_url},
     matching::{BROWSER_ROOTS, browser_family, browser_title, class_key, distinguishable},
     model::{Window, Workspace},
+    snss,
     store::load,
 };
 use serde_json::{Value, json};
@@ -99,7 +100,11 @@ pub(crate) fn profile(w: &Window, live: bool) -> Option<Profile> {
     root = fs::canonicalize(&root)
         .or_else(|_| std::path::absolute(&root))
         .ok()?;
-    let name = meta(w, "browser_profile").or_else(|| flag(&args, "--profile-directory"));
+    // The singleton's startup argv identifies its first profile, not each
+    // compositor window it subsequently opens for other profiles.
+    let name = meta(w, "browser_profile").or_else(|| {
+        if live { None } else { flag(&args, "--profile-directory") }
+    });
     if name.is_some_and(|s| {
         s == "." || s == ".." || s.contains('/') || s.contains('\0') || s.is_empty()
     }) {
@@ -547,24 +552,51 @@ fn unique(mut it: impl Iterator<Item = Window>) -> Option<Window> {
     let w = it.next()?;
     it.next().is_none().then_some(w)
 }
-pub(crate) fn saved_tab_title_matches(saved: &Window, live_title: &str) -> bool {
-    let live = browser_title(live_title);
-    if !distinguishable(&live) {
-        return false;
+pub(crate) struct ExplicitJournal {
+    profile: String,
+    old_ids: HashSet<i32>,
+}
+
+impl ExplicitJournal {
+    fn read(p: &Profile) -> Option<Self> {
+        let name = p.name.as_ref()?;
+        let old_ids = snss::profile_windows(&p.root, name)?
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        Some(Self { profile: name.clone(), old_ids })
     }
-    if browser_title(&saved.title) == live {
-        return true;
+
+    pub(crate) fn before_launch(p: &Profile, mut wait: impl FnMut(Duration)) -> Option<Self> {
+        for delay in [0, 100, 250, 550] {
+            if delay != 0 {
+                wait(Duration::from_millis(delay));
+            }
+            if let Some(baseline) = Self::read(p) {
+                return Some(baseline);
+            }
+            if p.name.is_none() {
+                break;
+            }
+        }
+        None
     }
-    saved
-        .extra
-        .get("tab_titles")
-        .and_then(Value::as_array)
-        .is_some_and(|titles| {
-            titles
-                .iter()
-                .filter_map(Value::as_str)
-                .any(|t| browser_title(t) == live)
-        })
+
+    pub(crate) fn find(
+        &self,
+        w: &Window,
+        p: &Profile,
+        mut population: Vec<Window>,
+        eligible: impl Fn(&Window) -> bool,
+    ) -> Option<Window> {
+        let want = tabs(w)?;
+        capture_matching_journal(&mut population, |root, name, id| {
+            root == p.root && name == self.profile && !self.old_ids.contains(&id)
+        });
+        unique(population.into_iter().filter(|c| {
+            eligible(c) && meta(c, "tab_evidence") == Some("journal") && same_pages(tabs(c), &want)
+        }))
+    }
 }
 fn find_explicit(
     h: &Hyprland,
@@ -573,80 +605,27 @@ fn find_explicit(
     owned: &mut Launches,
     older: &HashSet<String>,
     stage: i32,
+    baseline: &ExplicitJournal,
 ) -> Result<Option<Window>> {
-    let urls = tabs(w);
     let start = Instant::now();
-    let mut stable: Option<(String, Instant)> = None;
     while start.elapsed() < Duration::from_secs(10) {
-        let candidates: Vec<_> = candidates(h, p, owned)?
-            .into_iter()
-            .filter(|c| {
-                c.workspace == stage
-                    && !older.contains(&c.address)
-                    && class_key(&w.class) == class_key(&c.class)
-            })
-            .collect();
-        if let Some(want) = &urls
-            && candidates.len() == 1
-        {
-            let mut population = h.windows()?;
-            add_identities(&mut population);
-            population.retain(|c| {
-                meta(c, "browser_root").is_some_and(|r| std::path::Path::new(r) == p.root)
-            });
-            capture_browser_tabs(&mut population);
-            if let Some(found) = unique(
-                population
-                    .iter()
-                    .filter(|c| {
-                        candidates.iter().any(|new| new.address == c.address)
-                            && meta(c, "tab_evidence") == Some("journal")
-                            && same_pages(tabs(c), want)
-                            && profile_matches(w, c)
-                    })
-                    .cloned(),
-            ) {
-                return Ok(Some(found));
-            }
-            // Some Chromium/Brave launches do not flush a new Session_* file
-            // immediately (or a saved URL redirects, changing the journal URL).
-            // Fall back to the sole new window mapped on the isolated staging
-            // workspace once it has stabilized and has no conflicting journal.
-            if let Some(found) = unique(
-                population
-                    .into_iter()
-                    .filter(|c| c.address == candidates[0].address && profile_matches(w, c)),
-            ) {
-                let title_hit = saved_tab_title_matches(w, &found.title);
-                let has_journal = meta(&found, "tab_evidence") == Some("journal");
-                let eligible = if has_journal {
-                    title_hit
-                } else {
-                    !browser_title(&found.title).is_empty()
-                };
-                if eligible {
-                    let (addr, since) =
-                        stable.get_or_insert_with(|| (found.address.clone(), Instant::now()));
-                    if *addr != found.address {
-                        stable = Some((found.address.clone(), Instant::now()));
-                    } else {
-                        let (min_stable, min_elapsed) = if title_hit {
-                            (Duration::from_secs(2), Duration::from_millis(2500))
-                        } else {
-                            (Duration::from_secs(4), Duration::from_secs(5))
-                        };
-                        if since.elapsed() >= min_stable && start.elapsed() >= min_elapsed {
-                            return Ok(Some(found));
-                        }
-                    }
-                } else {
-                    stable = None;
-                }
-            } else {
-                stable = None;
-            }
-        } else {
-            stable = None;
+        keep_stage(h, stage)?;
+        if let Some(pid) = lock_pid(p) {
+            owned.browser_process(pid);
+        }
+        let mut population = h.windows()?;
+        add_identities(&mut population);
+        // Include pre-existing and off-stage windows for journal correlation,
+        // but never claim one. A late flush is not evidence for a lone title.
+        population.retain(|c| meta(c, "browser_root").is_some_and(|r| Path::new(r) == p.root));
+        if let Some(found) = baseline.find(w, p, population, |c| {
+            c.workspace == stage
+                && !older.contains(&c.address)
+                && !owned.parked.contains(&c.address)
+                && owned.owns(c)
+                && class_key(&w.class) == class_key(&c.class)
+        }) {
+            return Ok(Some(found));
         }
         thread::sleep(Duration::from_millis(150));
     }
@@ -810,9 +789,14 @@ pub(crate) fn restore_browsers(
     h.scope(stage, None, false)?;
 
     let mut bootstrapped = HashSet::new();
+    let mut unconfirmed = HashSet::new();
     for group in groups {
         let p = &group.profile;
         let w = &saved[group.members[0]];
+        if unconfirmed.contains(&p.root) {
+            log.push("earlier browser launch unconfirmed; skipped this browser group".into());
+            continue;
+        }
         keep_stage(h, stage)?;
         if let Some(pid) = lock_pid(p) {
             owned.browser_process(pid);
@@ -843,11 +827,15 @@ pub(crate) fn restore_browsers(
                     thread::sleep(Duration::from_millis(100));
                 }
             } else {
-                let mut windows = wait_startup(h, p, owned)?;
-                if windows.is_empty() {
+                let startup = wait_startup(h, p, owned)?;
+                if startup.is_empty() {
                     log.push("startup unconfirmed; suppressed duplicate fallback".into());
                     continue;
                 }
+                let mapped: HashSet<_> = startup.into_iter().map(|c| c.address).collect();
+                let mut windows = h.windows()?;
+                add_identities(&mut windows);
+                windows.retain(|c| meta(c, "browser_root").is_some_and(|r| Path::new(r) == p.root));
                 capture_browser_tabs(&mut windows);
                 // Claim exact tab sets before weaker legacy title matches.
                 let mut order = group.members.clone();
@@ -859,6 +847,7 @@ pub(crate) fn restore_browsers(
                         .iter()
                         .filter(|c| {
                             c.workspace == stage
+                                && mapped.contains(&c.address)
                                 && owned.owns(c)
                                 && class_key(&c.class) == class_key(&want.class)
                         })
@@ -952,7 +941,13 @@ pub(crate) fn restore_browsers(
                 log.push("unresolved startup window; suppressed duplicate launch".into());
                 continue;
             }
-            let older = before.iter().map(|w| w.address.clone()).collect();
+            let Some(baseline) = ExplicitJournal::before_launch(p, thread::sleep) else {
+                log.push(format!("saved#{i}: browser journal baseline unavailable; no launch"));
+                continue;
+            };
+            keep_stage(h, stage)?;
+            let older = before.iter().map(|w| w.address.clone())
+                .chain(h.windows()?.into_iter().map(|w| w.address)).collect();
             dispatch(&[i])?;
             match browser_launch(w, &launches[&i].argv) {
                 Ok(pid) => owned.browser_process(pid),
@@ -961,13 +956,20 @@ pub(crate) fn restore_browsers(
                     continue;
                 }
             }
-            if let Some(c) = find_explicit(h, w, p, owned, &older, stage)? {
+            if let Some(c) = find_explicit(h, w, p, owned, &older, stage, &baseline)? {
+                keep_stage(h, stage)?;
                 owned.pick(&c.address);
                 log.push(format!("opened explicit browser window {}", c.address));
                 to_stage(h, &c, stage, log);
-                keep_stage(h, stage)?;
                 select_tab(h, w, &c, stage, log)?;
                 got.insert(i, c);
+            } else {
+                log.push(format!("saved#{i}: no unique new browser window confirmed by the journal"));
+                // Do not let a delayed window for this request be mistaken for
+                // the next request's window, even if the saved pages coincide.
+                note_merged(h, w, &before, log);
+                unconfirmed.insert(p.root.clone());
+                break;
             }
             note_merged(h, w, &before, log);
         }
